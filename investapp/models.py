@@ -232,6 +232,25 @@ class Portfolio:
         for inv in self.investments:
             inv.tags = [t for t in inv.tags if t != name]
 
+    def move_tag(self, name: str, delta: int) -> bool:
+        """在标签管理里上移(-1)/下移(+1)，决定“按标签排序”的分组先后。"""
+        names = [t.name for t in self.tags]
+        if name not in names:
+            return False
+        i = names.index(name)
+        j = i + delta
+        if not 0 <= j < len(self.tags):
+            return False
+        self.tags[i], self.tags[j] = self.tags[j], self.tags[i]
+        return True
+
+    def tag_rank(self, name: str) -> int:
+        """标签在分组排序中的序号；未知标签排在最后。"""
+        for i, t in enumerate(self.tags):
+            if t.name == name:
+                return i
+        return len(self.tags)
+
     def ensure_tags(self, names) -> None:
         """确保这些标签存在于标签表中（导入时用于补建未知标签）。"""
         for n in names:

@@ -329,7 +329,8 @@ class TagManagerDialog(QDialog):
         self.resize(460, 380)
 
         lay = QVBoxLayout(self)
-        tip = QLabel("标签用于给投资条目打标（一个条目可选多个），如“招商”“同花顺”。")
+        tip = QLabel("标签用于给投资条目打标（一个条目可选多个），如“招商”“同花顺”。\n"
+                     "这里的顺序就是“按标签排序”时的分组先后，可用上移/下移调整。")
         tip.setWordWrap(True)
         lay.addWidget(tip)
 
@@ -340,12 +341,19 @@ class TagManagerDialog(QDialog):
         b_new = QPushButton("新建")
         b_edit = QPushButton("编辑")
         b_del = QPushButton("删除")
+        b_up = QPushButton("上移")
+        b_down = QPushButton("下移")
         b_close = QPushButton("关闭")
         b_new.clicked.connect(self._new)
         b_edit.clicked.connect(self._edit)
         b_del.clicked.connect(self._delete)
+        b_up.clicked.connect(lambda: self._move(-1))
+        b_down.clicked.connect(lambda: self._move(1))
         b_close.clicked.connect(self.accept)
         for b in (b_new, b_edit, b_del):
+            row.addWidget(b)
+        row.addSpacing(12)
+        for b in (b_up, b_down):
             row.addWidget(b)
         row.addStretch(1)
         row.addWidget(b_close)
@@ -354,7 +362,9 @@ class TagManagerDialog(QDialog):
         self.listw.itemDoubleClicked.connect(lambda *_: self._edit())
         self._reload()
 
-    def _reload(self):
+    def _reload(self, select: str | None = None):
+        if select is None:
+            select = self._current_name()
         self.listw.clear()
         if not self.portfolio.tags:
             hint = QListWidgetItem("还没有标签，点“新建”创建一个。")
@@ -366,10 +376,19 @@ class TagManagerDialog(QDialog):
             item.setIcon(_color_icon(t.color, 14))
             item.setData(Qt.UserRole, t.name)
             self.listw.addItem(item)
+            if t.name == select:
+                self.listw.setCurrentItem(item)
 
     def _current_name(self) -> str | None:
         item = self.listw.currentItem()
         return item.data(Qt.UserRole) if item is not None else None
+
+    def _move(self, delta: int):
+        name = self._current_name()
+        if not name:
+            return
+        if self.portfolio.move_tag(name, delta):
+            self._reload(select=name)
 
     def _new(self):
         dlg = TagEditDialog(self, "", _next_color(self.portfolio))
@@ -380,7 +399,7 @@ class TagManagerDialog(QDialog):
             QMessageBox.warning(self, "重名", f"标签“{name}”已存在。")
             return
         self.portfolio.add_tag(name, color)
-        self._reload()
+        self._reload(select=name)
 
     def _edit(self):
         name = self._current_name()
@@ -397,7 +416,7 @@ class TagManagerDialog(QDialog):
             QMessageBox.warning(
                 self, "无法保存", f"名称“{new_name}”为空或已被其他标签占用。")
             return
-        self._reload()
+        self._reload(select=new_name)
 
     def _delete(self):
         name = self._current_name()
@@ -557,6 +576,13 @@ class MainWindow(QMainWindow):
         self.filter_combo.currentIndexChanged.connect(self._on_filter_changed)
         flt_row.addWidget(self.filter_combo, 1)
         lay.addLayout(flt_row)
+
+        self.sort_tag_check = QCheckBox("按标签排序")
+        self.sort_tag_check.setToolTip(
+            "勾选后，同一标签的条目排在一起；多标签条目按第一个标签归组，无标签的排最后。\n"
+            "分组先后在“工具→标签管理”里用上移/下移调整。")
+        self.sort_tag_check.toggled.connect(self._on_sort_changed)
+        lay.addWidget(self.sort_tag_check)
 
         split = QSplitter(Qt.Vertical)
 
@@ -776,9 +802,20 @@ class MainWindow(QMainWindow):
             return not inv.tags
         return flt in inv.tags
 
+    def _sorted(self, invs: list[Investment]) -> list[Investment]:
+        """按标签分组排序：组顺序=标签管理里的顺序，组内保持录入顺序，无标签排最后。"""
+        if not self.sort_tag_check.isChecked() or not invs:
+            return invs
+        ranks = {t.name: i for i, t in enumerate(self.portfolio.tags)}
+        last = len(ranks)
+        # 稳定排序：同一分组内保留原有先后
+        return sorted(invs, key=lambda inv: ranks.get(inv.tags[0], last) if inv.tags else last)
+
     def _reload_lists(self, cur: Investment | None) -> Investment | None:
-        active = [i for i in self.portfolio.active if self._filter_accepts(i)]
-        cleared = [i for i in self.portfolio.cleared if self._filter_accepts(i)]
+        active = self._sorted([i for i in self.portfolio.active
+                               if self._filter_accepts(i)])
+        cleared = self._sorted([i for i in self.portfolio.cleared
+                                if self._filter_accepts(i)])
         sb_active = self.active_list.verticalScrollBar().value()
         sb_cleared = self.cleared_list.verticalScrollBar().value()
 
@@ -1051,6 +1088,11 @@ class MainWindow(QMainWindow):
         self._show_detail(inv)
 
     def _on_filter_changed(self):
+        if self._loading:
+            return
+        self.refresh()
+
+    def _on_sort_changed(self):
         if self._loading:
             return
         self.refresh()
@@ -1363,7 +1405,10 @@ class MainWindow(QMainWindow):
             "每笔交易记录汇率，期末用当前汇率估值，人民币收益自动包含汇率波动。<br><br>"
             "<b>标签</b>：在“工具→标签管理”里新建标签并设置颜色（如“招商”“同花顺”），"
             "然后在条目详情里点“选择标签…”为条目勾选多个标签；"
-            "点标签块可直接移除。左侧顶部可按标签筛选。<br><br>"
+            "点标签块可直接移除。左侧顶部可按标签筛选。<br>"
+            "<b>按标签排序</b>：勾选左侧“按标签排序”后，同一标签的条目排在一起；"
+            "多标签条目按第一个标签归组，无标签的排在最后；"
+            "分组先后就是“标签管理”里的顺序，可用上移/下移调整。<br><br>"
             "<b>已清仓列表</b>：当前市值为 0 且已有交易记录的条目会自动归入下方"
             "“已清仓”列表，选中后仅展示数据、不可编辑；"
             "右键可“移回持仓”（重新填写市值）或删除。<br><br>"

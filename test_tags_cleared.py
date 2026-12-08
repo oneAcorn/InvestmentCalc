@@ -161,6 +161,57 @@ app.processEvents()
 click_hits(al, 1, "持仓滚动回顶部")
 check("点另一列表会取消前一个选中", cl.currentRow() == -1)
 
+# ---------- 按标签排序
+w.portfolio = Portfolio()
+for n, c in (("招商", "#c0392b"), ("同花顺", "#e67e22"), ("支付宝", "#2980b9")):
+    w.portfolio.add_tag(n, c)
+for name, tags in (("A同花顺债", ["同花顺"]), ("B招商银行", ["招商"]), ("C无标签", []),
+                   ("D招商+同花顺", ["招商", "同花顺"]), ("E支付宝", ["支付宝"]),
+                   ("F招商2", ["招商"])):
+    inv = Investment(name=name, current_value=1000.0)
+    inv.tags = tags
+    inv.transactions.append(Transaction(date(2025, 1, 1), "买入", 1000.0, 1.0))
+    w.portfolio.add(inv)
+w.sort_tag_check.setChecked(False)
+w._current = None
+w.refresh()
+app.processEvents()
+
+
+def names(listw):
+    return [listw.item(i).data(Qt.UserRole).name for i in range(listw.count())]
+
+
+check("默认保持录入顺序",
+      names(w.active_list) == ["A同花顺债", "B招商银行", "C无标签", "D招商+同花顺",
+                               "E支付宝", "F招商2"])
+
+w.sort_tag_check.setChecked(True)
+app.processEvents()
+check("按标签排序：分组顺序=标签管理顺序，组内保持录入序，无标签最后",
+      names(w.active_list) == ["B招商银行", "D招商+同花顺", "F招商2", "A同花顺债",
+                               "E支付宝", "C无标签"], str(names(w.active_list)))
+check("排序后选中项不丢", w.current_investment() is not None)
+
+w.portfolio.move_tag("支付宝", -2)   # 支付宝提到最前
+w.refresh()
+app.processEvents()
+check("标签上移后分组顺序随之变化",
+      names(w.active_list)[0] == "E支付宝", str(names(w.active_list)))
+w.portfolio.move_tag("支付宝", 2)    # 移回原位
+w.refresh()
+app.processEvents()
+
+click_hits(w.active_list, len(names(w.active_list)) - 1, "排序状态下末行")
+w.active_list.verticalScrollBar().setValue(0)
+app.processEvents()
+click_hits(w.active_list, 0, "排序状态下首行")
+
+w.sort_tag_check.setChecked(False)
+app.processEvents()
+check("关闭排序恢复录入顺序",
+      names(w.active_list)[0] == "A同花顺债")
+
 w.close()
 if os.path.exists(tmp):
     os.remove(tmp)
