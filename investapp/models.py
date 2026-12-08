@@ -156,9 +156,11 @@ class Investment:
 
 class Portfolio:
     def __init__(self, investments: Optional[List[Investment]] = None,
-                 tags: Optional[List[Tag]] = None):
+                 tags: Optional[List[Tag]] = None,
+                 sort_by_tag: bool = False):
         self.investments: List[Investment] = investments if investments is not None else []
         self.tags: List[Tag] = tags if tags is not None else []
+        self.sort_by_tag: bool = bool(sort_by_tag)   # 界面偏好：列表按标签排序
 
     def find(self, name: str) -> Optional[Investment]:
         for inv in self.investments:
@@ -261,6 +263,7 @@ class Portfolio:
 
     def to_dict(self) -> dict:
         return {"base_currency": BASE_CURRENCY,
+                "sort_by_tag": self.sort_by_tag,
                 "tags": [t.to_dict() for t in self.tags],
                 "investments": [i.to_dict() for i in self.investments]}
 
@@ -268,7 +271,7 @@ class Portfolio:
     def from_dict(d: dict) -> "Portfolio":
         tags = [Tag.from_dict(x) for x in (d.get("tags") or [])]
         invs = [Investment.from_dict(x) for x in d.get("investments", [])]
-        pf = Portfolio(invs, tags)
+        pf = Portfolio(invs, tags, bool(d.get("sort_by_tag", False)))
         # 兼容旧数据：条目上出现但标签表里没有的名称自动补建
         known = {t.name for t in pf.tags}
         for inv in pf.investments:

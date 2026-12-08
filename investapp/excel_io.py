@@ -19,6 +19,7 @@ INV_HEADERS = ["名称", "类型", "币种", "当前市值(条目币种)", "当�
 TX_HEADERS = ["投资名称", "日期", "类型", "金额(条目币种)", "汇率",
               "当日持仓市值(条目币种,可选)", "备注"]
 TAG_HEADERS = ["标签名称", "颜色", "引用条目数"]
+SET_HEADERS = ["项目", "值"]
 
 TAG_SPLIT = re.compile(r"[,，、;；\s]+")
 
@@ -35,7 +36,9 @@ NOTE_LINES = [
     f"基础货币: {BASE_CURRENCY}",
     "",
     "投资 sheet 每行一个投资条目；交易 sheet 通过“投资名称”关联。",
-    "标签 sheet 记录标签名称与颜色(十六进制)，投资 sheet 的“标签”列用逗号分隔多个标签。",
+    "标签 sheet 记录标签名称与颜色(十六进制)；投资 sheet 的“标签”列按(条目内)先后顺序"
+    "列出多个标签，第一个即“按标签排序”的分组标签。",
+    "设置 sheet 记录界面偏好，如“按标签排序”是/否。",
     "",
     "类型取值: " + "、".join(INVESTMENT_TYPES),
     "币种取值: " + "、".join(CURRENCIES),
@@ -73,6 +76,11 @@ def export_to_excel(path: str, portfolio: Portfolio) -> None:
         ws_tag.append([t.name, t.color, portfolio.tag_usage(t.name)])
     _style_header(ws_tag, len(TAG_HEADERS))
 
+    ws_set = wb.create_sheet("设置")
+    ws_set.append(SET_HEADERS)
+    ws_set.append(["按标签排序", "是" if portfolio.sort_by_tag else "否"])
+    _style_header(ws_set, len(SET_HEADERS))
+
     ws_tx = wb.create_sheet("交易")
     ws_tx.append(TX_HEADERS)
     for inv in portfolio.investments:
@@ -91,6 +99,7 @@ def export_to_excel(path: str, portfolio: Portfolio) -> None:
 
     for ws, widths in ((ws_inv, [22, 14, 8, 20, 12, 30, 24]),
                        (ws_tag, [20, 12, 14]),
+                       (ws_set, [18, 10]),
                        (ws_tx, [22, 12, 10, 18, 10, 24, 30])):
         for i, w in enumerate(widths, start=1):
             ws.column_dimensions[get_column_letter(i)].width = w
@@ -102,6 +111,14 @@ def import_from_excel(path: str) -> Portfolio:
     wb = load_workbook(path, data_only=True)
     if "投资" not in wb.sheetnames:
         raise ValueError("Excel 中缺少“投资”工作表")
+
+    sort_by_tag = False
+    if "设置" in wb.sheetnames:
+        for r in wb["设置"].iter_rows(min_row=2, values_only=True):
+            if not r or r[0] in (None, ""):
+                continue
+            if str(r[0]).strip() == "按标签排序":
+                sort_by_tag = str(r[1]).strip() in ("是", "真", "True", "true", "1", "yes", "Y")
 
     tags: list[Tag] = []
     if "标签" in wb.sheetnames:
@@ -157,7 +174,7 @@ def import_from_excel(path: str) -> Portfolio:
                 holding_value=hval, note=note,
             ))
 
-    pf = Portfolio(investments, tags)
+    pf = Portfolio(investments, tags, sort_by_tag)
     # 标签 sheet 缺失或未覆盖时，按条目上出现的名称补建标签
     known = {t.name for t in pf.tags}
     for inv in pf.investments:

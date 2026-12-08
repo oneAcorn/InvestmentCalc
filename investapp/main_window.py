@@ -75,7 +75,9 @@ class TagChip(QLabel):
         self.setAlignment(Qt.AlignCenter)
 
     def mousePressEvent(self, event):
-        self.clicked.emit()
+        # 只有左键才算“点击”，右键要留给上下文菜单（左移/右移/移除）
+        if event.button() == Qt.LeftButton:
+            self.clicked.emit()
         super().mousePressEvent(event)
 
 
@@ -434,33 +436,39 @@ class TagManagerDialog(QDialog):
 
 
 class TagSelectDialog(QDialog):
-    """为单条目选择标签（可多选）。"""
+    """为单条目选择标签：勾选 + 上移/下移，列表顺序就是该条目的标签顺序。"""
 
     def __init__(self, parent, portfolio: Portfolio, selected):
         super().__init__(parent)
         self.portfolio = portfolio
-        self._selected = list(selected)
+        self._selected = [n for n in selected if portfolio.find_tag(n)]
         self.setWindowTitle("选择标签")
-        self.resize(380, 400)
+        self.resize(430, 470)
 
         lay = QVBoxLayout(self)
-        tip = QLabel("勾选要关联的标签，可多选。")
+        tip = QLabel("勾选要关联的标签（可多选）。列表从上到下就是该条目的标签顺序，"
+                     "第一个标签决定“按标签排序”时它归入哪一组，可用上移/下移调整。")
+        tip.setWordWrap(True)
         tip.setStyleSheet("color:#5b6b7c;")
         lay.addWidget(tip)
 
-        self.box_area = QWidget()
-        self.box_lay = QVBoxLayout(self.box_area)
-        self.box_lay.setContentsMargins(4, 0, 4, 0)
-        lay.addWidget(self.box_area, 1)
+        self.listw = QListWidget()
+        lay.addWidget(self.listw, 1)
 
         row = QHBoxLayout()
+        self.b_up = QPushButton("↑ 上移")
+        self.b_down = QPushButton("↓ 下移")
         b_new = QPushButton("新建标签…")
         b_manage = QPushButton("管理标签…")
+        self.b_up.clicked.connect(lambda: self._move(-1))
+        self.b_down.clicked.connect(lambda: self._move(1))
         b_new.clicked.connect(self._new_tag)
         b_manage.clicked.connect(self._manage)
+        row.addWidget(self.b_up)
+        row.addWidget(self.b_down)
+        row.addStretch(1)
         row.addWidget(b_new)
         row.addWidget(b_manage)
-        row.addStretch(1)
         lay.addLayout(row)
 
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
@@ -470,41 +478,82 @@ class TagSelectDialog(QDialog):
         buttons.rejected.connect(self.reject)
         lay.addWidget(buttons)
 
-        self._rebuild()
+        self.listw.itemDoubleClicked.connect(lambda *_: self._toggle_current())
+        self._render(self._initial_order(), None)
+        if self.listw.count():
+            self.listw.setCurrentRow(0)   # 便于直接用上移/下移
 
-    def _rebuild(self):
-        while self.box_lay.count():
-            it = self.box_lay.takeAt(0)
-            w = it.widget()
-            if w is not None:
-                w.hide()
-                w.setParent(None)
-                w.deleteLater()
-        if not self.portfolio.tags:
-            lbl = QLabel("还没有标签，点下方“新建标签…”创建。")
-            lbl.setStyleSheet("color:#8a97a6;")
-            self.box_lay.addWidget(lbl)
-        for t in self.portfolio.tags:
-            cb = QCheckBox(t.name)
-            cb.setIcon(_color_icon(t.color, 14))
-            cb.setChecked(t.name in self._selected)
-            self.box_lay.addWidget(cb)
-        self.box_lay.addStretch(1)
+    # ---------------------------------------------------------- 内部
+    def _initial_order(self) -> list[str]:
+        known = [t.name for t in self.portfolio.tags]
+        order = [n for n in self._selected if n in known]
+        order += [n for n in known if n not in order]
+        return order
 
-    def _keep_selection(self):
-        kept = self.selected_tags()
+    def _ordered(self) -> list[str]:
+        return [self.listw.item(i).data(Qt.UserRole)
+                for i in range(self.listw.count())]
+
+    def _states(self) -> dict[str, bool]:
+        out = {}
+        for i in range(self.listw.count()):
+            item = self.listw.item(i)
+            out[item.data(Qt.UserRole)] = item.checkState() == Qt.Checked
+        return out
+
+    def _render(self, order: list[str], states: dict[str, bool] | None,
+                select: str | None = None):
         alive = {t.name for t in self.portfolio.tags}
-        self._selected = [n for n in kept if n in alive]
+        order = [n for n in order if n in alive]
+        self.listw.clear()
+        if not order:
+            hint = QListWidgetItem("还没有标签，点下方“新建标签…”创建。")
+            hint.setFlags(Qt.NoItemFlags)
+            self.listw.addItem(hint)
+            return
+        for name in order:
+            item = QListWidgetItem(name)
+            item.setIcon(_color_icon(self.portfolio.tag_color(name), 14))
+            item.setData(Qt.UserRole, name)
+            item.setFlags(item.flags() | Qt.ItemIsUserCheckable | Qt.ItemIsSelectable)
+            checked = states.get(name, False) if states is not None else name in self._selected
+            item.setCheckState(Qt.Checked if checked else Qt.Unchecked)
+            self.listw.addItem(item)
+            if select is not None and name == select:
+                self.listw.setCurrentItem(item)
+
+    def _toggle_current(self):
+        item = self.listw.currentItem()
+        if item is None or not (item.flags() & Qt.ItemIsUserCheckable):
+            return
+        item.setCheckState(Qt.Unchecked if item.checkState() == Qt.Checked else Qt.Checked)
+
+    def _move(self, delta: int):
+        order = self._ordered()
+        item = self.listw.currentItem()
+        if item is None or len(order) < 2:
+            return
+        name = item.data(Qt.UserRole)
+        i = order.index(name)
+        j = i + delta
+        if not 0 <= j < len(order):
+            return
+        states = self._states()
+        order[i], order[j] = order[j], order[i]
+        self._render(order, states, select=name)
 
     def selected_tags(self) -> list[str]:
+        """按列表顺序返回勾选的标签（第一个即分组标签）。"""
         out = []
-        for i in range(self.box_lay.count()):
-            w = self.box_lay.itemAt(i).widget()
-            if isinstance(w, QCheckBox) and w.isChecked():
-                out.append(w.text())
+        for i in range(self.listw.count()):
+            item = self.listw.item(i)
+            if item.data(Qt.UserRole) and item.checkState() == Qt.Checked:
+                out.append(item.data(Qt.UserRole))
         return out
 
     def _new_tag(self):
+        order = self._ordered()
+        states = self._states()
         dlg = TagEditDialog(self, "", _next_color(self.portfolio))
         if dlg.exec() != QDialog.Accepted:
             return
@@ -512,16 +561,18 @@ class TagSelectDialog(QDialog):
         if self.portfolio.find_tag(name) is not None:
             QMessageBox.warning(self, "重名", f"标签“{name}”已存在。")
         else:
-            self._keep_selection()
             self.portfolio.add_tag(name, color)
-            self._selected = list(dict.fromkeys(self._selected + [name]))
-        self._rebuild()
+            order.append(name)
+            states[name] = True
+        self._render(order, states, select=name)
 
     def _manage(self):
-        self._keep_selection()
+        order = self._ordered()
+        states = self._states()
         TagManagerDialog(self, self.portfolio).exec()
-        self._keep_selection()
-        self._rebuild()
+        alive = [t.name for t in self.portfolio.tags]
+        order = [n for n in order if n in alive] + [n for n in alive if n not in order]
+        self._render(order, states)
 
 
 class MainWindow(QMainWindow):
@@ -537,6 +588,7 @@ class MainWindow(QMainWindow):
 
         self._build_ui()
         self._load_initial_data()
+        self._apply_sort_pref()
         self.refresh()
 
     # ------------------------------------------------------------ UI 构建
@@ -956,16 +1008,41 @@ class MainWindow(QMainWindow):
             self.chip_layout.addWidget(lbl)
             self.chip_layout.addStretch(1)
             return
-        for name in inv.tags:
+        for idx, name in enumerate(inv.tags):
             chip = TagChip(name, self.portfolio.tag_color(name))
+            first = idx == 0 and len(inv.tags) > 1
             if self._readonly:
                 chip.setToolTip(f"标签：{name}")
             else:
-                chip.setToolTip(f"标签：{name}（点击移除）")
+                extra = "（第一个标签=分组标签，右键可左移/右移）" if first else "（右键可左移/右移）"
+                chip.setToolTip(f"标签：{name}{extra}；左键点击移除")
                 chip.setCursor(Qt.PointingHandCursor)
                 chip.clicked.connect(lambda n=name: self._remove_tag(n))
+                chip.setContextMenuPolicy(Qt.CustomContextMenu)
+                chip.customContextMenuRequested.connect(
+                    lambda pos, n=name, c=chip: self._chip_menu(n, c, pos))
             self.chip_layout.addWidget(chip)
         self.chip_layout.addStretch(1)
+
+    def _chip_menu(self, name: str, chip: TagChip, pos):
+        inv = self.current_investment()
+        if inv is None or self._readonly or name not in inv.tags:
+            return
+        i = inv.tags.index(name)
+        menu = QMenu(self)
+        act_left = menu.addAction("← 左移一位")
+        act_right = menu.addAction("右移一位 →")
+        act_left.setEnabled(i > 0)
+        act_right.setEnabled(i < len(inv.tags) - 1)
+        menu.addSeparator()
+        act_del = menu.addAction("移除该标签")
+        act = menu.exec(chip.mapToGlobal(pos))
+        if act is act_left:
+            self._move_current_tag(name, -1)
+        elif act is act_right:
+            self._move_current_tag(name, 1)
+        elif act is act_del:
+            self._remove_tag(name)
 
     def _set_readonly(self, ro: bool):
         self._readonly = ro
@@ -1095,7 +1172,20 @@ class MainWindow(QMainWindow):
     def _on_sort_changed(self):
         if self._loading:
             return
+        want = self.sort_tag_check.isChecked()
+        if self.portfolio.sort_by_tag != want:
+            self.portfolio.sort_by_tag = want
+            self._auto_save()          # 勾选状态随数据一起存盘
         self.refresh()
+
+    def _apply_sort_pref(self):
+        """把数据里的“按标签排序”偏好回填到勾选框（不触发保存）。"""
+        prev = self._loading
+        self._loading = True
+        try:
+            self.sort_tag_check.setChecked(self.portfolio.sort_by_tag)
+        finally:
+            self._loading = prev
 
     def _select_inv(self, inv: Investment):
         self._current = inv
@@ -1247,6 +1337,21 @@ class MainWindow(QMainWindow):
             inv.tags = [t for t in inv.tags if t != name]
             self._save_and_refresh()
 
+    def _move_current_tag(self, name: str, delta: int):
+        """调整该条目内标签的先后；第一个标签决定“按标签排序”的分组。"""
+        inv = self.current_investment()
+        if inv is None or self._readonly or name not in inv.tags:
+            return
+        i = inv.tags.index(name)
+        j = i + delta
+        if not 0 <= j < len(inv.tags):
+            return
+        inv.tags[i], inv.tags[j] = inv.tags[j], inv.tags[i]
+        self.statusBar().showMessage(
+            f"“{inv.name}”标签顺序：{' › '.join(inv.tags)}"
+            f"（第一个标签决定按标签排序的分组）", 6000)
+        self._save_and_refresh()
+
     def manage_tags(self):
         TagManagerDialog(self, self.portfolio).exec()
         self._save_and_refresh()
@@ -1347,6 +1452,7 @@ class MainWindow(QMainWindow):
             return
         self.data_path = path
         self._current = None
+        self._apply_sort_pref()
         self.refresh()
 
     def save_json_as(self):
@@ -1392,6 +1498,7 @@ class MainWindow(QMainWindow):
         self.portfolio = new_pf
         self.data_path = None
         self._current = None
+        self._apply_sort_pref()
         self.refresh()
         QMessageBox.information(
             self, "导入成功",
@@ -1408,7 +1515,10 @@ class MainWindow(QMainWindow):
             "点标签块可直接移除。左侧顶部可按标签筛选。<br>"
             "<b>按标签排序</b>：勾选左侧“按标签排序”后，同一标签的条目排在一起；"
             "多标签条目按第一个标签归组，无标签的排在最后；"
-            "分组先后就是“标签管理”里的顺序，可用上移/下移调整。<br><br>"
+            "分组先后就是“标签管理”里的顺序，可用上移/下移调整。"
+            "该勾选状态会存进 JSON 与 Excel（“设置”页）。<br>"
+            "<b>条目内标签顺序</b>：在条目详情的标签行，右键某个标签可左移/右移（左键点击是移除）；"
+            "也可以打开“选择标签…”用上移/下移调整，第一个标签即为分组标签。<br><br>"
             "<b>已清仓列表</b>：当前市值为 0 且已有交易记录的条目会自动归入下方"
             "“已清仓”列表，选中后仅展示数据、不可编辑；"
             "右键可“移回持仓”（重新填写市值）或删除。<br><br>"
