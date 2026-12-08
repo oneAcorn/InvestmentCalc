@@ -2,23 +2,24 @@
 from __future__ import annotations
 
 import os
-import sys
 from datetime import date
 
-from PySide6.QtCore import QDate, Qt
+from PySide6.QtCore import QDate, QRect, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QIcon, QPainter, QPalette, QPixmap
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDateEdit, QDialog, QDialogButtonBox,
-    QDoubleSpinBox, QFileDialog, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
-    QListWidget, QListWidgetItem, QMainWindow, QMenuBar, QMessageBox,
-    QPushButton, QSplitter, QTableWidget, QTableWidgetItem, QVBoxLayout,
-    QWidget,
+    QAbstractItemView, QApplication, QCheckBox, QColorDialog, QComboBox,
+    QDateEdit, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog,
+    QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget,
+    QListWidgetItem, QMainWindow, QMenu, QMessageBox, QPushButton, QSplitter,
+    QStyle, QStyledItemDelegate, QStyleOptionViewItem, QTableWidget,
+    QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from .calc import InvestmentStats, PortfolioStats
 from .excel_io import export_to_excel, import_from_excel
 from .models import (
-    CURRENCIES, DEFAULT_FX, INVESTMENT_TYPES, MONEY_IN, TRANSACTION_TYPES,
-    Portfolio, Investment, Transaction,
+    CURRENCIES, DEFAULT_FX, DEFAULT_TAG_COLOR, INVESTMENT_TYPES, TAG_COLORS,
+    TRANSACTION_TYPES, Portfolio, Investment, Transaction,
 )
 
 APP_TITLE = "投资年化收益计算 (XIRR / TWRR)"
@@ -38,6 +39,135 @@ def _pct_color(v) -> str:
     if v is None:
         return "#666666"
     return "#c0392b" if v >= 0 else "#2e7d32"
+
+
+def _color_icon(color: str, size: int = 12) -> QIcon:
+    """生成一个圆角色块图标，用于下拉框 / 列表里的标签配色。"""
+    pm = QPixmap(size, size)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing, True)
+    p.setBrush(QColor(color))
+    p.setPen(Qt.NoPen)
+    p.drawRoundedRect(0, 0, size, size, 3, 3)
+    p.end()
+    return QIcon(pm)
+
+
+def _next_color(pf: Portfolio) -> str:
+    used = {t.color for t in pf.tags}
+    for c in TAG_COLORS:
+        if c not in used:
+            return c
+    return TAG_COLORS[len(pf.tags) % len(TAG_COLORS)]
+
+
+class TagChip(QLabel):
+    """可点击的彩色标签小块。"""
+    clicked = Signal()
+
+    def __init__(self, name: str, color: str, parent=None):
+        super().__init__(name, parent)
+        self.tag_name = name
+        self.setStyleSheet(
+            f"background:{color};color:#ffffff;border-radius:8px;"
+            f"padding:2px 8px;font-size:12px;")
+        self.setAlignment(Qt.AlignCenter)
+
+    def mousePressEvent(self, event):
+        self.clicked.emit()
+        super().mousePressEvent(event)
+
+
+class InvestmentItemDelegate(QStyledItemDelegate):
+    """两行绘制：第一行名称 + 市值/收益，第二行彩色标签。"""
+
+    ROW_HEIGHT = 50
+
+    def __init__(self, color_of, parent=None):
+        super().__init__(parent)
+        self._color_of = color_of
+
+    def sizeHint(self, option, index):
+        s = super().sizeHint(option, index)
+        s.setHeight(self.ROW_HEIGHT)
+        return s
+
+    def paint(self, painter, option, index):
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        opt.text = ""
+        widget = opt.widget
+        style = widget.style() if widget is not None else QApplication.style()
+        style.drawControl(QStyle.CE_ItemViewItem, opt, painter, widget)
+
+        inv = index.data(Qt.UserRole)
+        if inv is None:
+            return
+        right_text = index.data(Qt.UserRole + 1) or ""
+        right_color = index.data(Qt.UserRole + 2)
+
+        selected = bool(opt.state & QStyle.State_Selected)
+        if selected:
+            fg = opt.palette.color(QPalette.HighlightedText)
+            sub_fg = fg
+            right_fg = QColor(right_color) if right_color else fg
+        else:
+            fg = QColor("#1f2d3d")
+            sub_fg = QColor("#7b8794")
+            right_fg = QColor(right_color) if right_color else QColor("#5b6b7c")
+
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        rect = opt.rect.adjusted(10, 5, -10, -5)
+
+        # ---- 第一行
+        name_font = QFont(opt.font)
+        name_font.setBold(True)
+        fm_name = QFontMetrics(name_font)
+        line1_h = fm_name.height()
+        right_font = QFont(opt.font)
+        fm_right = QFontMetrics(right_font)
+        right_w = fm_right.horizontalAdvance(right_text) + 8
+
+        name_rect = QRect(rect.left(), rect.top(), max(20, rect.width() - right_w), line1_h)
+        painter.setFont(name_font)
+        painter.setPen(fg)
+        painter.drawText(
+            name_rect, Qt.AlignLeft | Qt.AlignVCenter,
+            fm_name.elidedText(inv.name, Qt.ElideRight, name_rect.width()))
+        if right_text:
+            painter.setFont(right_font)
+            painter.setPen(right_fg)
+            painter.drawText(
+                QRect(rect.right() - right_w, rect.top(), right_w, line1_h),
+                Qt.AlignRight | Qt.AlignVCenter, right_text)
+
+        # ---- 第二行：标签
+        chip_font = QFont(opt.font)
+        chip_font.setPointSizeF(max(7.5, opt.font.pointSizeF() - 1.5))
+        fm_chip = QFontMetrics(chip_font)
+        chip_h = max(16, fm_chip.height() + 2)
+        y = rect.bottom() - chip_h + 1
+        x = rect.left()
+        painter.setFont(chip_font)
+        if inv.tags:
+            for tag_name in inv.tags:
+                w = fm_chip.horizontalAdvance(tag_name) + 14
+                if x + w > rect.right():
+                    break
+                chip = QRect(x, y, w, chip_h)
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(QColor(self._color_of(tag_name)))
+                painter.drawRoundedRect(chip, chip_h / 2, chip_h / 2)
+                painter.setPen(QColor("#ffffff"))
+                painter.drawText(chip, Qt.AlignCenter, tag_name)
+                x += w + 5
+        else:
+            painter.setPen(sub_fg)
+            painter.drawText(QRect(rect.left(), y, rect.width(), chip_h),
+                             Qt.AlignLeft | Qt.AlignVCenter, f"{inv.itype} · 无标签")
+        painter.restore()
 
 
 class TransactionDialog(QDialog):
@@ -115,14 +245,276 @@ class TransactionDialog(QDialog):
         )
 
 
+# ---------------------------------------------------------------- 标签对话框
+class TagEditDialog(QDialog):
+    """新建 / 编辑单个标签：名称 + 颜色。"""
+
+    def __init__(self, parent, name: str = "", color: str = DEFAULT_TAG_COLOR,
+                 title: str = "新建标签"):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.setMinimumWidth(400)
+        self._color = color or DEFAULT_TAG_COLOR
+
+        grid = QGridLayout(self)
+        self.name_edit = QLineEdit(name)
+        self.name_edit.setPlaceholderText("例如：招商、同花顺")
+        grid.addWidget(QLabel("名称"), 0, 0)
+        grid.addWidget(self.name_edit, 0, 1, 1, 3)
+
+        grid.addWidget(QLabel("颜色"), 1, 0)
+        self.swatch = QPushButton()
+        self.swatch.setFixedSize(64, 26)
+        self.swatch.setCursor(Qt.PointingHandCursor)
+        self.swatch.setToolTip("点击选择自定义颜色")
+        self.swatch.clicked.connect(self._pick_color)
+        grid.addWidget(self.swatch, 1, 1)
+
+        self.preview = TagChip(name or "预览", self._color)
+        grid.addWidget(self.preview, 1, 2, 1, 2)
+
+        presets = QHBoxLayout()
+        for c in TAG_COLORS:
+            b = QPushButton()
+            b.setFixedSize(20, 20)
+            b.setCursor(Qt.PointingHandCursor)
+            b.setStyleSheet(
+                f"background:{c};border:1px solid #cfd6dd;border-radius:4px;")
+            b.setToolTip(c)
+            b.clicked.connect(lambda _=False, cc=c: self.set_color(cc))
+            presets.addWidget(b)
+        presets.addStretch(1)
+        grid.addLayout(presets, 2, 0, 1, 4)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self._on_accept)
+        buttons.rejected.connect(self.reject)
+        grid.addWidget(buttons, 3, 0, 1, 4)
+
+        self.name_edit.textChanged.connect(
+            lambda t: self.preview.setText(t.strip() or "预览"))
+        self.set_color(self._color)
+        self.name_edit.setFocus()
+
+    def set_color(self, color: str):
+        self._color = color
+        self.swatch.setStyleSheet(
+            f"background:{color};border:1px solid #9aa7b4;border-radius:4px;")
+        self.preview.setStyleSheet(
+            f"background:{color};color:#ffffff;border-radius:8px;"
+            f"padding:2px 8px;font-size:12px;")
+
+    def _pick_color(self):
+        c = QColorDialog.getColor(QColor(self._color), self, "选择标签颜色")
+        if c.isValid():
+            self.set_color(c.name())
+
+    def _on_accept(self):
+        if not self.name_edit.text().strip():
+            QMessageBox.information(self, "提示", "标签名称不能为空。")
+            return
+        self.accept()
+
+    def result_tag(self) -> tuple[str, str]:
+        return self.name_edit.text().strip(), self._color
+
+
+class TagManagerDialog(QDialog):
+    """标签管理：新建 / 编辑 / 删除，直接改动传入的 Portfolio。"""
+
+    def __init__(self, parent, portfolio: Portfolio):
+        super().__init__(parent)
+        self.portfolio = portfolio
+        self.setWindowTitle("标签管理")
+        self.resize(460, 380)
+
+        lay = QVBoxLayout(self)
+        tip = QLabel("标签用于给投资条目打标（一个条目可选多个），如“招商”“同花顺”。")
+        tip.setWordWrap(True)
+        lay.addWidget(tip)
+
+        self.listw = QListWidget()
+        lay.addWidget(self.listw, 1)
+
+        row = QHBoxLayout()
+        b_new = QPushButton("新建")
+        b_edit = QPushButton("编辑")
+        b_del = QPushButton("删除")
+        b_close = QPushButton("关闭")
+        b_new.clicked.connect(self._new)
+        b_edit.clicked.connect(self._edit)
+        b_del.clicked.connect(self._delete)
+        b_close.clicked.connect(self.accept)
+        for b in (b_new, b_edit, b_del):
+            row.addWidget(b)
+        row.addStretch(1)
+        row.addWidget(b_close)
+        lay.addLayout(row)
+
+        self.listw.itemDoubleClicked.connect(lambda *_: self._edit())
+        self._reload()
+
+    def _reload(self):
+        self.listw.clear()
+        if not self.portfolio.tags:
+            hint = QListWidgetItem("还没有标签，点“新建”创建一个。")
+            hint.setFlags(Qt.NoItemFlags)
+            self.listw.addItem(hint)
+            return
+        for t in self.portfolio.tags:
+            item = QListWidgetItem(f"{t.name}      （{self.portfolio.tag_usage(t.name)} 个条目）")
+            item.setIcon(_color_icon(t.color, 14))
+            item.setData(Qt.UserRole, t.name)
+            self.listw.addItem(item)
+
+    def _current_name(self) -> str | None:
+        item = self.listw.currentItem()
+        return item.data(Qt.UserRole) if item is not None else None
+
+    def _new(self):
+        dlg = TagEditDialog(self, "", _next_color(self.portfolio))
+        if dlg.exec() != QDialog.Accepted:
+            return
+        name, color = dlg.result_tag()
+        if self.portfolio.find_tag(name) is not None:
+            QMessageBox.warning(self, "重名", f"标签“{name}”已存在。")
+            return
+        self.portfolio.add_tag(name, color)
+        self._reload()
+
+    def _edit(self):
+        name = self._current_name()
+        if not name:
+            return
+        tag = self.portfolio.find_tag(name)
+        if tag is None:
+            return
+        dlg = TagEditDialog(self, tag.name, tag.color, "编辑标签")
+        if dlg.exec() != QDialog.Accepted:
+            return
+        new_name, color = dlg.result_tag()
+        if not self.portfolio.update_tag(name, new_name, color):
+            QMessageBox.warning(
+                self, "无法保存", f"名称“{new_name}”为空或已被其他标签占用。")
+            return
+        self._reload()
+
+    def _delete(self):
+        name = self._current_name()
+        if not name:
+            return
+        n = self.portfolio.tag_usage(name)
+        msg = f"删除标签“{name}”？"
+        if n:
+            msg += f"\n\n将从 {n} 个投资条目上移除该标签（条目本身不会被删除）。"
+        if QMessageBox.question(self, "确认", msg,
+                                QMessageBox.Yes | QMessageBox.No) != QMessageBox.Yes:
+            return
+        self.portfolio.remove_tag(name)
+        self._reload()
+
+
+class TagSelectDialog(QDialog):
+    """为单条目选择标签（可多选）。"""
+
+    def __init__(self, parent, portfolio: Portfolio, selected):
+        super().__init__(parent)
+        self.portfolio = portfolio
+        self._selected = list(selected)
+        self.setWindowTitle("选择标签")
+        self.resize(380, 400)
+
+        lay = QVBoxLayout(self)
+        tip = QLabel("勾选要关联的标签，可多选。")
+        tip.setStyleSheet("color:#5b6b7c;")
+        lay.addWidget(tip)
+
+        self.box_area = QWidget()
+        self.box_lay = QVBoxLayout(self.box_area)
+        self.box_lay.setContentsMargins(4, 0, 4, 0)
+        lay.addWidget(self.box_area, 1)
+
+        row = QHBoxLayout()
+        b_new = QPushButton("新建标签…")
+        b_manage = QPushButton("管理标签…")
+        b_new.clicked.connect(self._new_tag)
+        b_manage.clicked.connect(self._manage)
+        row.addWidget(b_new)
+        row.addWidget(b_manage)
+        row.addStretch(1)
+        lay.addLayout(row)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Ok).setText("确定")
+        buttons.button(QDialogButtonBox.Cancel).setText("取消")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        lay.addWidget(buttons)
+
+        self._rebuild()
+
+    def _rebuild(self):
+        while self.box_lay.count():
+            it = self.box_lay.takeAt(0)
+            w = it.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+        if not self.portfolio.tags:
+            lbl = QLabel("还没有标签，点下方“新建标签…”创建。")
+            lbl.setStyleSheet("color:#8a97a6;")
+            self.box_lay.addWidget(lbl)
+        for t in self.portfolio.tags:
+            cb = QCheckBox(t.name)
+            cb.setIcon(_color_icon(t.color, 14))
+            cb.setChecked(t.name in self._selected)
+            self.box_lay.addWidget(cb)
+        self.box_lay.addStretch(1)
+
+    def _keep_selection(self):
+        kept = self.selected_tags()
+        alive = {t.name for t in self.portfolio.tags}
+        self._selected = [n for n in kept if n in alive]
+
+    def selected_tags(self) -> list[str]:
+        out = []
+        for i in range(self.box_lay.count()):
+            w = self.box_lay.itemAt(i).widget()
+            if isinstance(w, QCheckBox) and w.isChecked():
+                out.append(w.text())
+        return out
+
+    def _new_tag(self):
+        dlg = TagEditDialog(self, "", _next_color(self.portfolio))
+        if dlg.exec() != QDialog.Accepted:
+            return
+        name, color = dlg.result_tag()
+        if self.portfolio.find_tag(name) is not None:
+            QMessageBox.warning(self, "重名", f"标签“{name}”已存在。")
+        else:
+            self._keep_selection()
+            self.portfolio.add_tag(name, color)
+            self._selected = list(dict.fromkeys(self._selected + [name]))
+        self._rebuild()
+
+    def _manage(self):
+        self._keep_selection()
+        TagManagerDialog(self, self.portfolio).exec()
+        self._keep_selection()
+        self._rebuild()
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(APP_TITLE)
-        self.resize(1100, 720)
+        self.resize(1180, 760)
         self.portfolio = Portfolio()
         self.data_path = None
         self._loading = False
+        self._readonly = False
+        self._current: Investment | None = None
 
         self._build_ui()
         self._load_initial_data()
@@ -138,6 +530,8 @@ class MainWindow(QMainWindow):
         fm.addAction("退出", self.close)
 
         tm = menu.addMenu("工具")
+        tm.addAction("标签管理…", self.manage_tags)
+        tm.addSeparator()
         tm.addAction("导出 Excel…", self.export_excel)
         tm.addAction("导入 Excel…", self.import_excel)
 
@@ -147,30 +541,81 @@ class MainWindow(QMainWindow):
         splitter = QSplitter(Qt.Horizontal)
         splitter.addWidget(self._build_left())
         splitter.addWidget(self._build_right())
-        splitter.setSizes([300, 800])
+        splitter.setSizes([340, 840])
         self.setCentralWidget(splitter)
+        self.statusBar().showMessage("就绪")
 
     def _build_left(self) -> QWidget:
         w = QWidget()
         lay = QVBoxLayout(w)
-        lay.addWidget(QLabel("投资条目"))
-        self.list_widget = QListWidget()
-        self.list_widget.currentRowChanged.connect(self._on_select)
-        lay.addWidget(self.list_widget)
+        lay.setContentsMargins(8, 8, 4, 8)
 
-        row = QHBoxLayout()
+        flt_row = QHBoxLayout()
+        flt_row.addWidget(QLabel("标签筛选"))
+        self.filter_combo = QComboBox()
+        self.filter_combo.setMinimumWidth(120)
+        self.filter_combo.currentIndexChanged.connect(self._on_filter_changed)
+        flt_row.addWidget(self.filter_combo, 1)
+        lay.addLayout(flt_row)
+
+        split = QSplitter(Qt.Vertical)
+
+        # 持仓列表
+        top = QWidget()
+        tlay = QVBoxLayout(top)
+        tlay.setContentsMargins(0, 0, 0, 0)
+        self.active_title = QLabel("投资条目")
+        self.active_title.setStyleSheet("font-weight:bold;")
+        tlay.addWidget(self.active_title)
+        self.active_list = QListWidget()
+        self.active_list.setItemDelegate(
+            InvestmentItemDelegate(lambda n: self.portfolio.tag_color(n), self.active_list))
+        self.active_list.setUniformItemSizes(True)
+        self.active_list.setAlternatingRowColors(False)
+        self.active_list.currentRowChanged.connect(
+            lambda *_: self._handle_select(self.active_list))
+        tlay.addWidget(self.active_list, 1)
+
+        btn_row = QHBoxLayout()
         btn_new = QPushButton("新建")
         btn_del = QPushButton("删除")
         btn_new.clicked.connect(self.add_investment)
         btn_del.clicked.connect(self.delete_investment)
-        row.addWidget(btn_new)
-        row.addWidget(btn_del)
-        lay.addLayout(row)
+        btn_row.addWidget(btn_new)
+        btn_row.addWidget(btn_del)
+        tlay.addLayout(btn_row)
+        split.addWidget(top)
+
+        # 已清仓列表
+        bottom = QWidget()
+        blay = QVBoxLayout(bottom)
+        blay.setContentsMargins(0, 0, 0, 0)
+        self.cleared_title = QLabel("已清仓")
+        self.cleared_title.setStyleSheet("font-weight:bold;color:#5b6b7c;")
+        blay.addWidget(self.cleared_title)
+        self.cleared_list = QListWidget()
+        self.cleared_list.setItemDelegate(
+            InvestmentItemDelegate(lambda n: self.portfolio.tag_color(n), self.cleared_list))
+        self.cleared_list.setUniformItemSizes(True)
+        self.cleared_list.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.cleared_list.customContextMenuRequested.connect(self._cleared_menu)
+        self.cleared_list.currentRowChanged.connect(
+            lambda *_: self._handle_select(self.cleared_list))
+        blay.addWidget(self.cleared_list, 1)
+        hint = QLabel("市值为 0 的条目自动归入此表，仅供查看（右键可移回持仓）。")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color:#8a97a6;font-size:11px;")
+        blay.addWidget(hint)
+        split.addWidget(bottom)
+
+        split.setSizes([420, 220])
+        lay.addWidget(split, 1)
         return w
 
     def _build_right(self) -> QWidget:
         w = QWidget()
         lay = QVBoxLayout(w)
+        lay.setContentsMargins(4, 8, 8, 8)
 
         self.summary_label = QLabel()
         self.summary_label.setWordWrap(True)
@@ -201,6 +646,7 @@ class MainWindow(QMainWindow):
         self.value_spin.setRange(0.0, 1e15)
         self.value_spin.setDecimals(2)
         self.value_spin.valueChanged.connect(self._commit_value)
+        self.value_spin.editingFinished.connect(self._on_value_editing_finished)
         form.addWidget(self.value_spin, 1, 3)
 
         form.addWidget(QLabel("当前汇率(→人民币)"), 2, 0)
@@ -214,7 +660,24 @@ class MainWindow(QMainWindow):
         self.note_edit = QLineEdit()
         self.note_edit.editingFinished.connect(self._commit_note)
         form.addWidget(self.note_edit, 2, 3)
+
+        form.addWidget(QLabel("标签"), 3, 0)
+        self.tag_area = QWidget()
+        self.chip_layout = QHBoxLayout(self.tag_area)
+        self.chip_layout.setContentsMargins(0, 0, 0, 0)
+        self.chip_layout.setSpacing(5)
+        form.addWidget(self.tag_area, 3, 1, 1, 2)
+        self.tag_btn = QPushButton("选择标签…")
+        self.tag_btn.clicked.connect(self.choose_tags)
+        form.addWidget(self.tag_btn, 3, 3)
         lay.addLayout(form)
+
+        self.ro_hint = QLabel("🔒 已清仓（当前市值 0）：本条目为只读视图，不可修改。")
+        self.ro_hint.setStyleSheet(
+            "background:#fff6e5;border:1px solid #f0d9a8;color:#8a6d1f;"
+            "padding:6px;border-radius:4px;")
+        self.ro_hint.setVisible(False)
+        lay.addWidget(self.ro_hint)
 
         self.stats_label = QLabel()
         self.stats_label.setWordWrap(True)
@@ -234,15 +697,15 @@ class MainWindow(QMainWindow):
         lay.addWidget(self.tx_table)
 
         row = QHBoxLayout()
-        b_add = QPushButton("添加交易")
-        b_edit = QPushButton("编辑交易")
-        b_del = QPushButton("删除交易")
-        b_add.clicked.connect(self.add_transaction)
-        b_edit.clicked.connect(self.edit_transaction)
-        b_del.clicked.connect(self.delete_transaction)
-        row.addWidget(b_add)
-        row.addWidget(b_edit)
-        row.addWidget(b_del)
+        self.btn_tx_add = QPushButton("添加交易")
+        self.btn_tx_edit = QPushButton("编辑交易")
+        self.btn_tx_del = QPushButton("删除交易")
+        self.btn_tx_add.clicked.connect(self.add_transaction)
+        self.btn_tx_edit.clicked.connect(self.edit_transaction)
+        self.btn_tx_del.clicked.connect(self.delete_transaction)
+        row.addWidget(self.btn_tx_add)
+        row.addWidget(self.btn_tx_edit)
+        row.addWidget(self.btn_tx_del)
         row.addStretch(1)
         lay.addLayout(row)
         return w
@@ -258,76 +721,223 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(self, "载入失败", f"无法载入 {candidate}:\n{e}")
 
     def current_investment(self) -> Investment | None:
-        row = self.list_widget.currentRow()
-        if 0 <= row < len(self.portfolio.investments):
-            return self.portfolio.investments[row]
-        return None
+        return self._current
 
     # ------------------------------------------------------------ 刷新
     def refresh(self):
         """完整刷新：重建列表、表单、统计、交易表。用于结构性变化。"""
         self._loading = True
         try:
-            cur = self.current_investment()
-            self._reload_list(cur)
-            self._load_detail(cur)
-            self._load_stats(cur)
-            self._load_transactions(cur)
-            self._update_summary()
+            cur = self._current
+            if cur is not None and cur not in self.portfolio.investments:
+                cur = None
+            self._reload_filter()
+            cur = self._reload_lists(cur)
+            self._current = cur
         finally:
             self._loading = False
+        self._show_detail(cur)
 
-    def _reload_list(self, cur: Investment | None):
-        self.list_widget.blockSignals(True)
-        self.list_widget.clear()
-        for inv in self.portfolio.investments:
-            item = QListWidgetItem(
-                f"{inv.name}   ({inv.currency})  ¥{_fmt_num(inv.current_value_cny)}")
-            item.setData(Qt.UserRole, inv.name)
-            self.list_widget.addItem(item)
-        if cur is not None:
-            idx = self.portfolio.investments.index(cur)
-            self.list_widget.setCurrentRow(idx)
-        elif self.list_widget.count() > 0:
-            self.list_widget.setCurrentRow(0)
-        self.list_widget.blockSignals(False)
+    def _show_detail(self, inv: Investment | None):
+        """只刷新右侧详情/统计/交易表，绝不动左侧列表（列表重建会让点击命错行）。"""
+        prev = self._loading
+        self._loading = True
+        try:
+            self._load_detail(inv)
+            self._load_stats(inv)
+            self._load_transactions(inv)
+            self._update_summary()
+        finally:
+            self._loading = prev
+
+    def _reload_filter(self):
+        """重建标签筛选下拉，尽量保留当前选择。"""
+        flt = self.filter_combo.currentData()
+        self.filter_combo.blockSignals(True)
+        self.filter_combo.clear()
+        self.filter_combo.addItem("全部标签", None)
+        self.filter_combo.addItem("无标签", "")
+        for t in self.portfolio.tags:
+            self.filter_combo.addItem(_color_icon(t.color), f"{t.name}  ({self.portfolio.tag_usage(t.name)})", t.name)
+        idx = 0
+        if flt is not None:
+            for i in range(self.filter_combo.count()):
+                if self.filter_combo.itemData(i) == flt:
+                    idx = i
+                    break
+        self.filter_combo.setCurrentIndex(idx)
+        self.filter_combo.blockSignals(False)
+
+    def _filter_accepts(self, inv: Investment) -> bool:
+        flt = self.filter_combo.currentData()
+        if flt is None:
+            return True
+        if flt == "":
+            return not inv.tags
+        return flt in inv.tags
+
+    def _reload_lists(self, cur: Investment | None) -> Investment | None:
+        active = [i for i in self.portfolio.active if self._filter_accepts(i)]
+        cleared = [i for i in self.portfolio.cleared if self._filter_accepts(i)]
+        sb_active = self.active_list.verticalScrollBar().value()
+        sb_cleared = self.cleared_list.verticalScrollBar().value()
+
+        self.active_list.blockSignals(True)
+        self.cleared_list.blockSignals(True)
+        try:
+            self._fill_list(self.active_list, active)
+            self._fill_list(self.cleared_list, cleared)
+            self.active_list.verticalScrollBar().setValue(sb_active)
+            self.cleared_list.verticalScrollBar().setValue(sb_cleared)
+            n_act, n_clr = len(self.portfolio.active), len(self.portfolio.cleared)
+            self.active_title.setText(f"投资条目（{n_act}）")
+            self.cleared_title.setText(f"已清仓（{n_clr}）")
+
+            if cur is not None and cur not in self.portfolio.investments:
+                cur = None
+            target_list = None
+            if cur is not None:
+                if cur.is_cleared and cur in cleared:
+                    target_list = self.cleared_list
+                elif not cur.is_cleared and cur in active:
+                    target_list = self.active_list
+            if target_list is None:  # 当前项被筛掉：退回第一个可见条目
+                if active:
+                    target_list, cur = self.active_list, active[0]
+                elif cleared:
+                    target_list, cur = self.cleared_list, cleared[0]
+                else:
+                    cur = None
+            if target_list is None:
+                self.active_list.setCurrentRow(-1)
+                self.cleared_list.setCurrentRow(-1)
+            else:
+                other = (self.cleared_list if target_list is self.active_list
+                         else self.active_list)
+                other.setCurrentRow(-1)
+                item = self._item_of(target_list, cur)
+                row = target_list.row(item) if item is not None else -1
+                target_list.setCurrentRow(row)
+                if item is not None:
+                    target_list.scrollToItem(item, QAbstractItemView.EnsureVisible)
+        finally:
+            self.active_list.blockSignals(False)
+            self.cleared_list.blockSignals(False)
+        return cur
+
+    @staticmethod
+    def _item_of(listw: QListWidget, inv: Investment):
+        for i in range(listw.count()):
+            item = listw.item(i)
+            if item.data(Qt.UserRole) is inv:
+                return item
+        return None
+
+    def _fill_list(self, listw: QListWidget, invs):
+        listw.clear()
+        for inv in invs:
+            item = QListWidgetItem(inv.name)
+            item.setData(Qt.UserRole, inv)
+            self._decorate_item(item, inv)
+            listw.addItem(item)
+
+    def _decorate_item(self, item: QListWidgetItem, inv: Investment):
+        """填充条目右侧摘要文字/颜色与提示。"""
+        st = InvestmentStats(inv, date.today())
+        if inv.is_cleared:
+            text = f"{_fmt_num(st.profit)}  {_fmt_pct(st.simple_return)}"
+            item.setData(Qt.UserRole + 1, text)
+            item.setData(Qt.UserRole + 2, _pct_color(st.simple_return))
+            tip = (f"{inv.name} · {inv.itype} · 已清仓\n"
+                   f"累计投入 ¥{_fmt_num(st.paid)}  累计收益 ¥{_fmt_num(st.profit)}"
+                   f" ({_fmt_pct(st.simple_return)})\n"
+                   f"XIRR {_fmt_pct(st.xirr)}   交易 {len(inv.transactions)} 笔")
+        else:
+            cur_prefix = "" if inv.currency == "CNY" else f"{inv.currency} "
+            item.setData(Qt.UserRole + 1, f"{cur_prefix}¥{_fmt_num(inv.current_value_cny)}")
+            item.setData(Qt.UserRole + 2, None)
+            tags = "、".join(inv.tags) if inv.tags else "无"
+            tip = (f"{inv.name} · {inv.itype} · {inv.currency}\n"
+                   f"市值 {_fmt_num(inv.current_value)} → ¥{_fmt_num(inv.current_value_cny)}\n"
+                   f"累计投入 ¥{_fmt_num(st.paid)}  收益 ¥{_fmt_num(st.profit)}"
+                   f" ({_fmt_pct(st.simple_return)})\n"
+                   f"XIRR {_fmt_pct(st.xirr)}   标签：{tags}")
+        item.setToolTip(tip)
+
+    def _update_list_text(self, inv: Investment | None):
+        if inv is None:
+            return
+        for listw in (self.active_list, self.cleared_list):
+            item = self._item_of(listw, inv)
+            if item is not None and item.data(Qt.UserRole) is inv:
+                self._decorate_item(item, inv)
+                listw.viewport().update()
 
     def _recalc(self):
-        """轻量刷新：只更新统计/汇总/交易表与列表文本，不回填表单输入框。
-        用于金额/汇率等输入过程中，避免打断手动输入。"""
+        """轻量刷新：只更新统计/汇总/交易表与列表文本，不回填表单输入框。"""
         inv = self.current_investment()
         self._update_list_text(inv)
         self._load_stats(inv)
         self._load_transactions(inv)
         self._update_summary()
 
-    def _update_list_text(self, inv: Investment | None):
-        if inv is None:
-            return
-        try:
-            idx = self.portfolio.investments.index(inv)
-        except ValueError:
-            return
-        item = self.list_widget.item(idx)
-        if item is not None:
-            item.setText(
-                f"{inv.name}   ({inv.currency})  ¥{_fmt_num(inv.current_value_cny)}")
-
     def _load_detail(self, inv: Investment | None):
-        if inv is None:
-            self.name_edit.clear()
-            self.itype_combo.setCurrentIndex(0)
-            self.currency_combo.setCurrentIndex(0)
-            self.value_spin.setValue(0)
-            self.fx_spin.setValue(1.0)
-            self.note_edit.clear()
+        prev = self._loading
+        self._loading = True
+        try:
+            if inv is None:
+                self.name_edit.clear()
+                self.itype_combo.setCurrentIndex(0)
+                self.currency_combo.setCurrentIndex(0)
+                self.value_spin.setValue(0)
+                self.fx_spin.setValue(1.0)
+                self.note_edit.clear()
+            else:
+                self.name_edit.setText(inv.name)
+                self.itype_combo.setCurrentText(inv.itype)
+                self.currency_combo.setCurrentText(inv.currency)
+                self.value_spin.setValue(inv.current_value)
+                self.fx_spin.setValue(inv.current_fx)
+                self.note_edit.setText(inv.note)
+        finally:
+            self._loading = prev
+        self._set_readonly(inv is None or inv.is_cleared)
+        self._load_tags(inv if inv is not None else None)
+
+    def _load_tags(self, inv: Investment | None):
+        while self.chip_layout.count():
+            it = self.chip_layout.takeAt(0)
+            w = it.widget()
+            if w is not None:
+                # 先摘掉再删除：deleteLater 生效前旧控件仍会按旧尺寸重绘
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+        if inv is None or not inv.tags:
+            lbl = QLabel("（无标签）")
+            lbl.setStyleSheet("color:#9aa7b4;")
+            self.chip_layout.addWidget(lbl)
+            self.chip_layout.addStretch(1)
             return
-        self.name_edit.setText(inv.name)
-        self.itype_combo.setCurrentText(inv.itype)
-        self.currency_combo.setCurrentText(inv.currency)
-        self.value_spin.setValue(inv.current_value)
-        self.fx_spin.setValue(inv.current_fx)
-        self.note_edit.setText(inv.note)
+        for name in inv.tags:
+            chip = TagChip(name, self.portfolio.tag_color(name))
+            if self._readonly:
+                chip.setToolTip(f"标签：{name}")
+            else:
+                chip.setToolTip(f"标签：{name}（点击移除）")
+                chip.setCursor(Qt.PointingHandCursor)
+                chip.clicked.connect(lambda n=name: self._remove_tag(n))
+            self.chip_layout.addWidget(chip)
+        self.chip_layout.addStretch(1)
+
+    def _set_readonly(self, ro: bool):
+        self._readonly = ro
+        for w in (self.name_edit, self.itype_combo, self.currency_combo,
+                  self.value_spin, self.note_edit, self.tag_btn):
+            w.setEnabled(not ro)
+        for b in (self.btn_tx_add, self.btn_tx_edit, self.btn_tx_del):
+            b.setEnabled(not ro)
+        self.ro_hint.setVisible(ro)
         self._sync_fx_enabled()
 
     def _load_stats(self, inv: Investment | None):
@@ -337,8 +947,15 @@ class MainWindow(QMainWindow):
             return
         st = InvestmentStats(inv, date.today())
         c = inv.currency
+        head = f"<b>{inv.name}</b>  |  {inv.itype}  |  {c}"
+        if inv.is_cleared:
+            head += "  |  <span style='color:#8a6d1f'>已清仓</span>"
+        if inv.tags:
+            head += "  |  " + " ".join(
+                f"<span style='background:{self.portfolio.tag_color(t)};color:#fff'>"
+                f"&nbsp;{t}&nbsp;</span>" for t in inv.tags)
         html = [
-            f"<b>{inv.name}</b>  |  {inv.itype}  |  {c}",
+            head,
             f"当前市值: {_fmt_num(inv.current_value)} {c}  ≈ ¥{_fmt_num(st.value_cny)}",
             f"累计投入(人民币): ¥{_fmt_num(st.paid)}",
             f"累计收益(人民币): ¥<b>{_fmt_num(st.profit)}</b>  "
@@ -389,23 +1006,72 @@ class MainWindow(QMainWindow):
         header.setStretchLastSection(True)
 
     def _update_summary(self):
-        ps = PortfolioStats(self.portfolio.investments, date.today())
-        n = len(self.portfolio.investments)
-        html = [
-            f"<b>投资组合</b>  共 {n} 项",
-            f"总市值: ¥{_fmt_num(ps.total_value_cny)}   "
+        today = date.today()
+        all_inv = self.portfolio.investments
+        act = self.portfolio.active
+        clr = self.portfolio.cleared
+        ps = PortfolioStats(all_inv, today)
+        ps_clr = PortfolioStats(clr, today) if clr else None
+        parts = [
+            f"<b>投资组合</b>  共 {len(all_inv)} 项（持仓 {len(act)} / 已清仓 {len(clr)}）",
+            f"持仓市值: ¥{_fmt_num(ps.total_value_cny)}   "
             f"累计投入: ¥{_fmt_num(ps.paid)}   "
             f"累计收益: ¥<span style='color:{_pct_color(ps.profit)}'>{_fmt_num(ps.profit)}</span> "
             f"({_fmt_pct(ps.simple_return)})",
             f"组合 XIRR(年化): <span style='color:{_pct_color(ps.xirr)}'>{_fmt_pct(ps.xirr)}</span>",
         ]
-        self.summary_label.setText(" | ".join(html))
+        if ps_clr is not None:
+            parts.append(
+                f"已清仓累计收益: ¥<span style='color:{_pct_color(ps_clr.profit)}'>"
+                f"{_fmt_num(ps_clr.profit)}</span> ({_fmt_pct(ps_clr.simple_return)})   "
+                f"已清仓 XIRR: <span style='color:{_pct_color(ps_clr.xirr)}'>"
+                f"{_fmt_pct(ps_clr.xirr)}</span>")
+        self.summary_label.setText(" | ".join(parts))
 
     # ------------------------------------------------------------ 事件
-    def _on_select(self):
+    def _handle_select(self, listw: QListWidget):
+        """点击列表条目：只切换右侧详情，不重建列表。"""
+        if self._loading:
+            return
+        item = listw.currentItem()
+        if item is None:
+            return
+        inv = item.data(Qt.UserRole)
+        if inv is None:
+            return
+        other = (self.cleared_list if listw is self.active_list
+                 else self.active_list)
+        if other.currentRow() != -1:
+            other.blockSignals(True)
+            other.setCurrentRow(-1)
+            other.blockSignals(False)
+        if inv is self._current:
+            return  # 同一条目重复点击，详情已经是它
+        self._current = inv
+        self._show_detail(inv)
+
+    def _on_filter_changed(self):
         if self._loading:
             return
         self.refresh()
+
+    def _select_inv(self, inv: Investment):
+        self._current = inv
+        self.refresh()
+
+    def _cleared_menu(self, pos):
+        item = self.cleared_list.itemAt(pos)
+        if item is None:
+            return
+        inv = item.data(Qt.UserRole)
+        if inv is None:
+            return
+        menu = QMenu(self)
+        menu.addAction("查看数据", lambda: self._select_inv(inv))
+        menu.addAction("移回持仓（重新填写市值）…", lambda: self._restore_inv(inv))
+        menu.addSeparator()
+        menu.addAction("删除条目…", lambda: self._delete_inv(inv))
+        menu.exec(self.cleared_list.mapToGlobal(pos))
 
     def _selected_or_warn(self) -> Investment | None:
         inv = self.current_investment()
@@ -414,7 +1080,7 @@ class MainWindow(QMainWindow):
         return inv
 
     def _commit_name(self):
-        if self._loading:
+        if self._loading or self._readonly:
             return
         inv = self.current_investment()
         if inv is None:
@@ -427,23 +1093,27 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "重名", "投资名称不能重复。")
             self.name_edit.setText(inv.name)
             return
+        if new_name == inv.name:
+            return
         inv.name = new_name
         self._save_and_refresh()
 
     def _commit_itype(self):
-        if self._loading:
+        if self._loading or self._readonly:
             return
         inv = self.current_investment()
-        if inv:
+        if inv and inv.itype != self.itype_combo.currentText():
             inv.itype = self.itype_combo.currentText()
             self._save_and_refresh()
 
     def _commit_currency(self):
-        if self._loading:
+        if self._loading or self._readonly:
             return
         inv = self.current_investment()
         if inv:
             new_cur = self.currency_combo.currentText()
+            if new_cur == inv.currency:
+                return
             inv.currency = new_cur
             if new_cur == "CNY":
                 inv.current_fx = 1.0
@@ -454,18 +1124,28 @@ class MainWindow(QMainWindow):
 
     def _sync_fx_enabled(self):
         non_cny = self.currency_combo.currentText() != "CNY"
-        self.fx_spin.setEnabled(non_cny)
+        self.fx_spin.setEnabled(non_cny and not self._readonly)
 
     def _commit_value(self):
-        if self._loading:
+        if self._loading or self._readonly:
             return
         inv = self.current_investment()
         if inv:
             inv.current_value = self.value_spin.value()
             self._save_and_recalc()
 
+    def _on_value_editing_finished(self):
+        """市值填完后再判断是否跨入“已清仓”，避免输入过程被打断。"""
+        if self._loading or self._readonly:
+            return
+        inv = self.current_investment()
+        if inv is not None and inv.is_cleared:
+            self.statusBar().showMessage(f"“{inv.name}”市值为 0，已移入已清仓列表", 6000)
+            # 延后到事件循环：此时可能在鼠标事件里（失焦），直接重建列表会让点击命错行
+            QTimer.singleShot(0, self.refresh)
+
     def _commit_fx(self):
-        if self._loading:
+        if self._loading or self._readonly:
             return
         inv = self.current_investment()
         if inv:
@@ -473,10 +1153,10 @@ class MainWindow(QMainWindow):
             self._save_and_recalc()
 
     def _commit_note(self):
-        if self._loading:
+        if self._loading or self._readonly:
             return
         inv = self.current_investment()
-        if inv:
+        if inv and inv.note != self.note_edit.text().strip():
             inv.note = self.note_edit.text().strip()
             self._save_and_refresh()
 
@@ -502,6 +1182,33 @@ class MainWindow(QMainWindow):
             if self.data_path is None:
                 self.data_path = path
 
+    # ------------------------------------------------------------ 标签
+    def choose_tags(self):
+        inv = self.current_investment()
+        if inv is None:
+            QMessageBox.information(self, "提示", "请先在左侧选择一个投资条目。")
+            return
+        if self._readonly:
+            QMessageBox.information(self, "已清仓", "已清仓条目为只读，不能修改标签。")
+            return
+        dlg = TagSelectDialog(self, self.portfolio, inv.tags)
+        accepted = dlg.exec() == QDialog.Accepted
+        if accepted:
+            inv.tags = dlg.selected_tags()
+        self._save_and_refresh()  # 弹窗内可能已新建/管理过标签
+
+    def _remove_tag(self, name: str):
+        inv = self.current_investment()
+        if inv is None or self._readonly:
+            return
+        if name in inv.tags:
+            inv.tags = [t for t in inv.tags if t != name]
+            self._save_and_refresh()
+
+    def manage_tags(self):
+        TagManagerDialog(self, self.portfolio).exec()
+        self._save_and_refresh()
+
     # ------------------------------------------------------------ 增删投资
     def add_investment(self):
         n = len(self.portfolio.investments) + 1
@@ -509,28 +1216,46 @@ class MainWindow(QMainWindow):
         while self.portfolio.find(name):
             n += 1
             name = f"投资{n}"
-        self.portfolio.add(Investment(name=name))
+        inv = Investment(name=name)
+        self.portfolio.add(inv)
+        self._current = inv
         self.refresh()
-        self.list_widget.setCurrentRow(len(self.portfolio.investments) - 1)
         self.name_edit.setFocus()
         self.name_edit.selectAll()
+        self.statusBar().showMessage(f"已新建“{name}”，填写市值与交易后自动计算收益", 6000)
 
     def delete_investment(self):
         inv = self._selected_or_warn()
         if inv is None:
             return
+        self._delete_inv(inv)
+
+    def _delete_inv(self, inv: Investment):
         ret = QMessageBox.question(
             self, "确认", f"删除投资条目“{inv.name}”及其全部交易记录？",
             QMessageBox.Yes | QMessageBox.No)
         if ret != QMessageBox.Yes:
             return
         self.portfolio.remove(inv)
+        if self._current is inv:
+            self._current = None
+        self._save_and_refresh()
+
+    def _restore_inv(self, inv: Investment):
+        val, ok = QInputDialog.getDouble(
+            self, "移回持仓",
+            f"为“{inv.name}”填写当前市值（{inv.currency}）：",
+            max(0.01, inv.current_value or 0.01), 0.01, 1e15, 2)
+        if not ok:
+            return
+        inv.current_value = val
+        self._current = inv
         self._save_and_refresh()
 
     # ------------------------------------------------------------ 交易增删改
     def add_transaction(self):
         inv = self._selected_or_warn()
-        if inv is None:
+        if inv is None or self._readonly:
             return
         dlg = TransactionDialog(self, inv.currency)
         if dlg.exec() == QDialog.Accepted:
@@ -539,7 +1264,7 @@ class MainWindow(QMainWindow):
 
     def edit_transaction(self):
         inv = self._selected_or_warn()
-        if inv is None:
+        if inv is None or self._readonly:
             return
         row = self.tx_table.currentRow()
         txs = inv.sorted_transactions()
@@ -556,7 +1281,7 @@ class MainWindow(QMainWindow):
 
     def delete_transaction(self):
         inv = self._selected_or_warn()
-        if inv is None:
+        if inv is None or self._readonly:
             return
         row = self.tx_table.currentRow()
         txs = inv.sorted_transactions()
@@ -579,6 +1304,7 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "打开失败", f"无法打开 {path}:\n{e}")
             return
         self.data_path = path
+        self._current = None
         self.refresh()
 
     def save_json_as(self):
@@ -623,10 +1349,11 @@ class MainWindow(QMainWindow):
                 return
         self.portfolio = new_pf
         self.data_path = None
+        self._current = None
         self.refresh()
         QMessageBox.information(
             self, "导入成功",
-            f"已导入 {len(new_pf.investments)} 个投资条目。")
+            f"已导入 {len(new_pf.investments)} 个投资条目、{len(new_pf.tags)} 个标签。")
 
     def show_about(self):
         msg = (
@@ -634,16 +1361,21 @@ class MainWindow(QMainWindow):
             "支持：普通存款、股票、ETF、基金、理财。<br>"
             "任意类型均可选择币种；选择非人民币币种即按外币投资处理，"
             "每笔交易记录汇率，期末用当前汇率估值，人民币收益自动包含汇率波动。<br><br>"
+            "<b>标签</b>：在“工具→标签管理”里新建标签并设置颜色（如“招商”“同花顺”），"
+            "然后在条目详情里点“选择标签…”为条目勾选多个标签；"
+            "点标签块可直接移除。左侧顶部可按标签筛选。<br><br>"
+            "<b>已清仓列表</b>：当前市值为 0 且已有交易记录的条目会自动归入下方"
+            "“已清仓”列表，选中后仅展示数据、不可编辑；"
+            "右键可“移回持仓”（重新填写市值）或删除。<br><br>"
             "<b>现金流约定</b>：买入/申购/存入 = 投入资金(负)；"
             "卖出/赎回/取出/分红/利息 = 收回资金(正)；当前市值作为期末正现金流。<br><br>"
             "<b>XIRR</b>：按交易日折算的人民币口径内部收益率(年化)。<br>"
             "<b>TWRR</b>：时间加权收益率。填“当日整仓市值”后计算精确值；"
             "未填时按成本估算(打星标注)。<br><br>"
             "<b>外币理财</b>：每笔交易记录汇率，期末用当前汇率估值，"
-            "人民币收益已自动包含汇率波动；另显示“外币口径(不含汇率)”的 XIRR/TWRR，"
-            "即纯按外币本金与收益计算的年化。<br><br>"
+            "人民币收益已自动包含汇率波动；另显示“外币口径(不含汇率)”的 XIRR/TWRR。<br><br>"
             "数据默认保存到程序目录下的 portfolio.json，"
             "可通过“文件→另存数据”更换位置；"
-            "Excel 导出后也可再导入(可往返)。"
+            "Excel 导出后也可再导入(可往返，含标签)。"
         )
         QMessageBox.information(self, "使用说明", msg)

@@ -25,6 +25,13 @@ MONEY_OUT = {"卖出", "赎回", "取出", "分红", "利息"}
 
 DEFAULT_FX = {"CNY": 1.0, "USD": 7.20, "HKD": 0.92, "EUR": 7.80, "JPY": 0.048, "GBP": 9.10}
 
+# 标签可选颜色（新建标签时按顺序取默认值，用户可改）
+TAG_COLORS = [
+    "#c0392b", "#e67e22", "#c9a227", "#27ae60", "#2980b9",
+    "#8e44ad", "#16a085", "#7f8c8d", "#2c3e50", "#c2185b",
+]
+DEFAULT_TAG_COLOR = "#2980b9"
+
 
 def parse_date(value) -> date:
     if isinstance(value, date):
@@ -39,6 +46,21 @@ def normalize_itype(value: str) -> str:
     if value == "外币理财":
         return "理财"
     return value
+
+
+@dataclass
+class Tag:
+    """投资标签：名称 + 颜色，供条目多选关联。"""
+    name: str
+    color: str = DEFAULT_TAG_COLOR
+
+    def to_dict(self) -> dict:
+        return {"name": self.name, "color": self.color}
+
+    @staticmethod
+    def from_dict(d: dict) -> "Tag":
+        return Tag(name=str(d.get("name", "")).strip(),
+                   color=str(d.get("color") or DEFAULT_TAG_COLOR))
 
 
 @dataclass
@@ -68,11 +90,17 @@ class Investment:
     current_value: float = 0.0   # 条目币种
     current_fx: float = 1.0      # 估值时的汇率
     note: str = ""
+    tags: List[str] = field(default_factory=list)   # 关联的标签名（可多个）
     transactions: List[Transaction] = field(default_factory=list)
 
     @property
     def current_value_cny(self) -> float:
         return self.current_value * self.current_fx
+
+    @property
+    def is_cleared(self) -> bool:
+        """已清仓：当前市值为 0 且已有交易记录（新建的空条目不算清仓）。"""
+        return abs(self.current_value_cny) < 1e-6 and bool(self.transactions)
 
     def sorted_transactions(self) -> List[Transaction]:
         return sorted(self.transactions, key=lambda t: t.date)
@@ -85,6 +113,7 @@ class Investment:
             "current_value": self.current_value,
             "current_fx": self.current_fx,
             "note": self.note,
+            "tags": list(self.tags),
             "transactions": [
                 {
                     "date": t.date.isoformat(),
@@ -120,13 +149,16 @@ class Investment:
             current_value=float(d.get("current_value", 0.0)),
             current_fx=float(d.get("current_fx", 1.0)),
             note=d.get("note", ""),
+            tags=[str(x) for x in (d.get("tags") or []) if str(x).strip()],
             transactions=txs,
         )
 
 
 class Portfolio:
-    def __init__(self, investments: Optional[List[Investment]] = None):
-        self.investments: List[Investment] = investments or []
+    def __init__(self, investments: Optional[List[Investment]] = None,
+                 tags: Optional[List[Tag]] = None):
+        self.investments: List[Investment] = investments if investments is not None else []
+        self.tags: List[Tag] = tags if tags is not None else []
 
     def find(self, name: str) -> Optional[Investment]:
         for inv in self.investments:
@@ -141,13 +173,92 @@ class Portfolio:
         if inv in self.investments:
             self.investments.remove(inv)
 
+    # ------------------------------------------------------------ 标签
+    @property
+    def active(self) -> List[Investment]:
+        return [i for i in self.investments if not i.is_cleared]
+
+    @property
+    def cleared(self) -> List[Investment]:
+        return [i for i in self.investments if i.is_cleared]
+
+    def find_tag(self, name: str) -> Optional[Tag]:
+        for t in self.tags:
+            if t.name == name:
+                return t
+        return None
+
+    def tag_color(self, name: str) -> str:
+        t = self.find_tag(name)
+        return t.color if t else DEFAULT_TAG_COLOR
+
+    def add_tag(self, name: str, color: str = "") -> Optional[Tag]:
+        """新建标签；重名返回已有标签，名称为空返回 None。"""
+        name = (name or "").strip()
+        if not name:
+            return None
+        exist = self.find_tag(name)
+        if exist is not None:
+            return exist
+        used = {t.color for t in self.tags}
+        if not color:
+            color = next((c for c in TAG_COLORS if c not in used), TAG_COLORS[len(self.tags) % len(TAG_COLORS)])
+        tag = Tag(name=name, color=color)
+        self.tags.append(tag)
+        return tag
+
+    def update_tag(self, old_name: str, new_name: str, color: str) -> bool:
+        """改名/改色；改名会同步更新所有条目的标签引用。"""
+        tag = self.find_tag(old_name)
+        if tag is None:
+            return False
+        new_name = (new_name or "").strip()
+        if not new_name:
+            return False
+        other = self.find_tag(new_name)
+        if other is not None and other is not tag:
+            return False  # 与新名称冲突
+        if new_name != old_name:
+            for inv in self.investments:
+                inv.tags = [new_name if t == old_name else t for t in inv.tags]
+                inv.tags = list(dict.fromkeys(inv.tags))
+            tag.name = new_name
+        tag.color = color or tag.color
+        return True
+
+    def remove_tag(self, name: str) -> None:
+        """删除标签，并从所有条目上移除该标签。"""
+        self.tags = [t for t in self.tags if t.name != name]
+        for inv in self.investments:
+            inv.tags = [t for t in inv.tags if t != name]
+
+    def ensure_tags(self, names) -> None:
+        """确保这些标签存在于标签表中（导入时用于补建未知标签）。"""
+        for n in names:
+            self.add_tag(n)
+
+    def tag_usage(self, name: str) -> int:
+        return sum(1 for inv in self.investments if name in inv.tags)
+
     def to_dict(self) -> dict:
         return {"base_currency": BASE_CURRENCY,
+                "tags": [t.to_dict() for t in self.tags],
                 "investments": [i.to_dict() for i in self.investments]}
 
     @staticmethod
     def from_dict(d: dict) -> "Portfolio":
-        return Portfolio([Investment.from_dict(x) for x in d.get("investments", [])])
+        tags = [Tag.from_dict(x) for x in (d.get("tags") or [])]
+        invs = [Investment.from_dict(x) for x in d.get("investments", [])]
+        pf = Portfolio(invs, tags)
+        # 兼容旧数据：条目上出现但标签表里没有的名称自动补建
+        known = {t.name for t in pf.tags}
+        for inv in pf.investments:
+            inv.tags = list(dict.fromkeys(t for t in inv.tags if t.strip()))
+            for name in inv.tags:
+                if name not in known:
+                    pf.add_tag(name)
+                    known.add(name)
+        return pf
 
     def save_json(self, path: str) -> None:
         with open(path, "w", encoding="utf-8") as f:

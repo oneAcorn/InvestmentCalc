@@ -1,21 +1,33 @@
 """Excel 导出 / 导入（可往返）。"""
 from __future__ import annotations
 
+import re
 from datetime import date, datetime
 
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Font, PatternFill, Alignment
 from openpyxl.utils import get_column_letter
 
-from .models import (BASE_CURRENCY, CURRENCIES, INVESTMENT_TYPES, Portfolio,
-                     Investment, Transaction, normalize_itype, parse_date)
+from .models import (BASE_CURRENCY, CURRENCIES, DEFAULT_TAG_COLOR,
+                     INVESTMENT_TYPES, Portfolio, Investment, Transaction, Tag,
+                     normalize_itype, parse_date)
 
 HEADER_FILL = PatternFill("solid", fgColor="305496")
 HEADER_FONT = Font(color="FFFFFF", bold=True)
 
-INV_HEADERS = ["名称", "类型", "币种", "当前市值(条目币种)", "当前汇率", "备注"]
+INV_HEADERS = ["名称", "类型", "币种", "当前市值(条目币种)", "当前汇率", "备注", "标签"]
 TX_HEADERS = ["投资名称", "日期", "类型", "金额(条目币种)", "汇率",
               "当日持仓市值(条目币种,可选)", "备注"]
+TAG_HEADERS = ["标签名称", "颜色", "引用条目数"]
+
+TAG_SPLIT = re.compile(r"[,，、;；\s]+")
+
+
+def _split_tags(v) -> list[str]:
+    if not v:
+        return []
+    return [x for x in TAG_SPLIT.split(str(v).strip()) if x]
+
 
 NOTE_LINES = [
     "投资条目导出/导入说明",
@@ -23,6 +35,7 @@ NOTE_LINES = [
     f"基础货币: {BASE_CURRENCY}",
     "",
     "投资 sheet 每行一个投资条目；交易 sheet 通过“投资名称”关联。",
+    "标签 sheet 记录标签名称与颜色(十六进制)，投资 sheet 的“标签”列用逗号分隔多个标签。",
     "",
     "类型取值: " + "、".join(INVESTMENT_TYPES),
     "币种取值: " + "、".join(CURRENCIES),
@@ -30,6 +43,7 @@ NOTE_LINES = [
     "（买入/申购/存入=投入资金；卖出/赎回/取出/分红/利息=收回资金）",
     "金额以条目币种记录(正数)；汇率 = 1 条目币种折合多少人民币(人民币条目填 1)。",
     "当日持仓市值可选，用于精确计算 TWRR(时间加权收益率)。",
+    "当前市值为 0 且已有交易记录的条目，在程序中会归入“已清仓”列表。",
 ]
 
 
@@ -49,8 +63,15 @@ def export_to_excel(path: str, portfolio: Portfolio) -> None:
     ws_inv.append(INV_HEADERS)
     for inv in portfolio.investments:
         ws_inv.append([inv.name, inv.itype, inv.currency,
-                       inv.current_value, inv.current_fx, inv.note])
+                       inv.current_value, inv.current_fx, inv.note,
+                       "、".join(inv.tags)])
     _style_header(ws_inv, len(INV_HEADERS))
+
+    ws_tag = wb.create_sheet("标签")
+    ws_tag.append(TAG_HEADERS)
+    for t in portfolio.tags:
+        ws_tag.append([t.name, t.color, portfolio.tag_usage(t.name)])
+    _style_header(ws_tag, len(TAG_HEADERS))
 
     ws_tx = wb.create_sheet("交易")
     ws_tx.append(TX_HEADERS)
@@ -68,7 +89,8 @@ def export_to_excel(path: str, portfolio: Portfolio) -> None:
         ws_note.cell(row=i, column=1, value=line)
     ws_note.column_dimensions["A"].width = 80
 
-    for ws, widths in ((ws_inv, [22, 14, 8, 20, 12, 30]),
+    for ws, widths in ((ws_inv, [22, 14, 8, 20, 12, 30, 24]),
+                       (ws_tag, [20, 12, 14]),
                        (ws_tx, [22, 12, 10, 18, 10, 24, 30])):
         for i, w in enumerate(widths, start=1):
             ws.column_dimensions[get_column_letter(i)].width = w
@@ -80,6 +102,14 @@ def import_from_excel(path: str) -> Portfolio:
     wb = load_workbook(path, data_only=True)
     if "投资" not in wb.sheetnames:
         raise ValueError("Excel 中缺少“投资”工作表")
+
+    tags: list[Tag] = []
+    if "标签" in wb.sheetnames:
+        for r in wb["标签"].iter_rows(min_row=2, values_only=True):
+            if not r or r[0] in (None, ""):
+                continue
+            color = str(r[1]).strip() if len(r) > 1 and r[1] else ""
+            tags.append(Tag(name=str(r[0]).strip(), color=color or DEFAULT_TAG_COLOR))
 
     ws_inv = wb["投资"]
     rows_inv = list(ws_inv.iter_rows(min_row=2, values_only=True))
@@ -105,6 +135,7 @@ def import_from_excel(path: str) -> Portfolio:
             current_value=float(r[3]) if r[3] is not None else 0.0,
             current_fx=float(r[4]) if r[4] else 1.0,
             note=str(r[5]).strip() if len(r) > 5 and r[5] else "",
+            tags=_split_tags(r[6]) if len(r) > 6 else [],
         ))
 
     if "交易" in wb.sheetnames:
@@ -126,7 +157,16 @@ def import_from_excel(path: str) -> Portfolio:
                 holding_value=hval, note=note,
             ))
 
-    return Portfolio(investments)
+    pf = Portfolio(investments, tags)
+    # 标签 sheet 缺失或未覆盖时，按条目上出现的名称补建标签
+    known = {t.name for t in pf.tags}
+    for inv in pf.investments:
+        inv.tags = list(dict.fromkeys(inv.tags))
+        for name in inv.tags:
+            if name not in known:
+                pf.add_tag(name)
+                known.add(name)
+    return pf
 
 
 def _find_by_name(investments, name):
