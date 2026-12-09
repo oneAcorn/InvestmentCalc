@@ -220,4 +220,5 @@ logs/
 portfolio.json
 .workbuddy/
 *.bak
+backups/
 snapshots/

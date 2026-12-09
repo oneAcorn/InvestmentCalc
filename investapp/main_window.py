@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import os
-from datetime import date
+from datetime import date, datetime
 
 from PySide6.QtCore import QDate, QRect, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QIcon, QPainter, QPalette, QPixmap
@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
+from .backup import daily_snapshot, list_backups, make_bak, restore
 from .calc import InvestmentStats, PortfolioStats
 from .excel_io import export_to_excel, import_from_excel
 from .models import (
@@ -598,6 +599,8 @@ class MainWindow(QMainWindow):
         fm = menu.addMenu("文件")
         fm.addAction("打开数据…", self.open_json)
         fm.addAction("另存数据…", self.save_json_as)
+        fm.addSeparator()
+        fm.addAction("从备份恢复…", self.restore_backup)
         fm.addSeparator()
         fm.addAction("退出", self.close)
 
@@ -1413,7 +1416,9 @@ class MainWindow(QMainWindow):
     def _auto_save(self):
         path = self.data_path or self._default_data_path()
         try:
+            make_bak(path)                 # 保存前保留上一版，改错了可回滚
             self.portfolio.save_json(path)
+            daily_snapshot(path)           # 每天首份保存后的状态归档一份
         except Exception as e:
             QMessageBox.warning(self, "保存失败", str(e))
         else:
@@ -1597,10 +1602,50 @@ class MainWindow(QMainWindow):
             return
         try:
             self.portfolio.save_json(path)
+            daily_snapshot(path)
         except Exception as e:
             QMessageBox.critical(self, "保存失败", str(e))
             return
         self.data_path = path
+
+    def restore_backup(self):
+        """从 .bak 或每日归档恢复；恢复前把当前数据另存一份 before-restore。"""
+        path = self.data_path or self._default_data_path()
+        items = list_backups(path)
+        if not items:
+            QMessageBox.information(
+                self, "从备份恢复",
+                "还没有备份。\n\n每次保存会自动生成同名 .bak，"
+                "并把每天首份保存的状态归档到 backups/ 目录。")
+            return
+        labels = [f"{datetime.fromtimestamp(ts).strftime('%Y-%m-%d %H:%M')}    "
+                  f"{os.path.basename(p)}" for p, ts in items]
+        item, ok = QInputDialog.getItem(self, "从备份恢复",
+                                        "选择备份（越靠上越新）：", labels, 0, False)
+        if not ok or not item:
+            return
+        chosen = items[labels.index(item)][0]
+        ret = QMessageBox.question(
+            self, "确认恢复",
+            f"将用以下备份覆盖当前数据：\n{chosen}\n\n"
+            "当前数据会先另存为 backups/before-restore-*.json。继续？",
+            QMessageBox.Yes | QMessageBox.No)
+        if ret != QMessageBox.Yes:
+            return
+        try:
+            safety = restore(chosen, path)
+            self.portfolio = Portfolio.load_json(path)
+        except Exception as e:
+            QMessageBox.critical(self, "恢复失败", str(e))
+            return
+        self.data_path = path
+        self._current = None
+        self._apply_sort_pref()
+        self.refresh()
+        msg = f"已从 {os.path.basename(chosen)} 恢复"
+        if safety:
+            msg += f"；原数据存于 {os.path.basename(safety)}"
+        self.statusBar().showMessage(msg, 10000)
 
     def export_excel(self):
         path, _ = QFileDialog.getSaveFileName(
