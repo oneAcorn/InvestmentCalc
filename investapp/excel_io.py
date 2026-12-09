@@ -15,7 +15,8 @@ from .models import (BASE_CURRENCY, CURRENCIES, DEFAULT_TAG_COLOR,
 HEADER_FILL = PatternFill("solid", fgColor="305496")
 HEADER_FONT = Font(color="FFFFFF", bold=True)
 
-INV_HEADERS = ["名称", "类型", "币种", "当前市值(条目币种)", "当前汇率", "备注", "标签", "账本"]
+INV_HEADERS = ["名称", "类型", "币种", "当前市值(条目币种)", "当前汇率", "备注", "标签",
+               "账本", "大类"]
 TX_HEADERS = ["投资名称", "日期", "类型", "金额(条目币种)", "汇率",
               "当日持仓市值(条目币种,可选)", "备注"]
 TAG_HEADERS = ["标签名称", "颜色", "引用条目数"]
@@ -41,6 +42,7 @@ NOTE_LINES = [
     "列出多个标签，第一个即“按标签排序”的分组标签。",
     "“账本”列用于按账户/用途分开核算（如“股票账”“美元账”“存款账”），留空表示未分账本；"
     "账本列表由条目派生，不需要单独维护。",
+    "“大类”列取 权益/固收/现金/另类，留空则按类型与标签自动推断。",
     "设置 sheet 记录界面偏好，如“按标签排序”是/否、估值日、各币种汇率更新日。",
     "快照 sheet 每行 = 日期 + 账本 + 当日市值(人民币)；用于计算时间加权收益与最大回撤。"
     "账本留空或写“未分账本”表示未分账本。",
@@ -72,7 +74,7 @@ def export_to_excel(path: str, portfolio: Portfolio) -> None:
     for inv in portfolio.investments:
         ws_inv.append([inv.name, inv.itype, inv.currency,
                        inv.current_value, inv.current_fx, inv.note,
-                       "、".join(inv.tags), inv.book])
+                       "、".join(inv.tags), inv.book, inv.asset_class])
     _style_header(ws_inv, len(INV_HEADERS))
 
     ws_tag = wb.create_sheet("标签")
@@ -116,7 +118,7 @@ def export_to_excel(path: str, portfolio: Portfolio) -> None:
         ws_note.cell(row=i, column=1, value=line)
     ws_note.column_dimensions["A"].width = 80
 
-    for ws, widths in ((ws_inv, [22, 14, 8, 20, 12, 30, 24, 14]),
+    for ws, widths in ((ws_inv, [22, 14, 8, 20, 12, 30, 24, 14, 10]),
                        (ws_tag, [20, 12, 14]),
                        (ws_set, [18, 40]),
                        (ws_snap, [14, 18, 18]),
@@ -192,6 +194,7 @@ def import_from_excel(path: str) -> Portfolio:
             note=str(r[5]).strip() if len(r) > 5 and r[5] else "",
             tags=_split_tags(r[6]) if len(r) > 6 else [],
             book=str(r[7]).strip() if len(r) > 7 and r[7] else "",
+            asset_class=str(r[8]).strip() if len(r) > 8 and r[8] else "",
         ))
 
     if "交易" in wb.sheetnames:

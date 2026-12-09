@@ -17,6 +17,9 @@ BASE_CURRENCY = "CNY"
 
 INVESTMENT_TYPES = ["普通存款", "股票", "ETF", "基金", "理财"]
 CURRENCIES = ["CNY", "USD", "HKD", "EUR", "JPY", "GBP"]
+# 资产大类：与 itype 分开——itype 是“记账形态”，大类才是配置口径
+ASSET_CLASSES = ["权益", "固收", "现金", "另类"]
+ASSET_CLASS_UNSET = "未分类"
 
 TRANSACTION_TYPES = ["买入", "卖出", "存入", "取出", "申购", "赎回", "分红", "利息"]
 
@@ -53,6 +56,23 @@ def normalize_itype(value: str) -> str:
     if value == "外币理财":
         return "理财"
     return value
+
+
+def infer_asset_class(inv: "Investment") -> str:
+    """资产大类：显式指定的优先，否则按标签与类型推断。"""
+    if inv.asset_class:
+        return inv.asset_class
+    if "固收" in inv.tags:
+        return "固收"
+    if inv.itype == "普通存款":
+        return "现金"
+    if inv.itype in ("股票", "ETF"):
+        return "权益"
+    if inv.itype == "基金":
+        return "权益"
+    if inv.itype == "理财":
+        return "固收"
+    return ASSET_CLASS_UNSET
 
 
 @dataclass
@@ -100,10 +120,15 @@ class Investment:
     tags: List[str] = field(default_factory=list)   # 关联的标签名（可多个）
     transactions: List[Transaction] = field(default_factory=list)
     book: str = ""                # 所属账本；空=未分账本
+    asset_class: str = ""         # 资产大类；空=按 itype/标签推断
 
     @property
     def book_label(self) -> str:
         return self.book or BOOK_UNNAMED_LABEL
+
+    @property
+    def asset_class_label(self) -> str:
+        return infer_asset_class(self)
 
     @property
     def current_value_cny(self) -> float:
@@ -126,6 +151,7 @@ class Investment:
             "current_fx": self.current_fx,
             "note": self.note,
             "book": self.book,
+            "asset_class": self.asset_class,
             "tags": list(self.tags),
             "transactions": [
                 {
@@ -165,6 +191,7 @@ class Investment:
             tags=[str(x) for x in (d.get("tags") or []) if str(x).strip()],
             transactions=txs,
             book=str(d.get("book") or "").strip(),
+            asset_class=str(d.get("asset_class") or "").strip(),
         )
 
 

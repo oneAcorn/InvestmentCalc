@@ -19,10 +19,11 @@ from .backup import daily_snapshot, list_backups, make_bak, restore
 from .calc import InvestmentStats, PortfolioStats, SnapshotStats
 from .excel_io import export_to_excel, import_from_excel
 from .models import (
-    BOOK_UNNAMED_LABEL, CURRENCIES, DEFAULT_FX, DEFAULT_TAG_COLOR,
-    INVESTMENT_TYPES, TAG_COLORS, TRANSACTION_TYPES, Portfolio, Investment,
-    Transaction,
+    ASSET_CLASSES, ASSET_CLASS_UNSET, BOOK_UNNAMED_LABEL, CURRENCIES, DEFAULT_FX,
+    DEFAULT_TAG_COLOR, INVESTMENT_TYPES, TAG_COLORS, TRANSACTION_TYPES,
+    Portfolio, Investment, Transaction, infer_asset_class,
 )
+from .lint import LEVEL_ERROR, LEVEL_INFO, LEVEL_WARN, lint
 
 APP_TITLE = "投资年化收益计算 (XIRR / TWRR)"
 
@@ -707,6 +708,81 @@ class SnapshotDialog(QDialog):
         self.reload()
 
 
+class LintDialog(QDialog):
+    """数据体检：列出会让统计失真的录入问题，双击可跳到对应条目。"""
+
+    LEVEL_COLORS = {LEVEL_ERROR: "#c0392b", LEVEL_WARN: "#b9770e",
+                    LEVEL_INFO: "#5b6b7c"}
+
+    def __init__(self, parent, window):
+        super().__init__(parent)
+        self.win = window
+        self.issues = []
+        self.setWindowTitle("数据体检")
+        self.resize(760, 520)
+        lay = QVBoxLayout(self)
+
+        self.summary = QLabel()
+        self.summary.setWordWrap(True)
+        self.summary.setTextFormat(Qt.RichText)
+        self.summary.setStyleSheet(
+            "background:#eef4fb;border:1px solid #b8cfe0;padding:8px;border-radius:4px;")
+        lay.addWidget(self.summary)
+
+        self.table = QTableWidget(0, 3)
+        self.table.setHorizontalHeaderLabels(["级别", "对象", "问题"])
+        self.table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.table.cellDoubleClicked.connect(self._jump)
+        self.table.setWordWrap(True)
+        lay.addWidget(self.table, 1)
+
+        btns = QHBoxLayout()
+        b_reload = QPushButton("重新检查")
+        b_close = QPushButton("关闭")
+        b_reload.clicked.connect(self.reload)
+        b_close.clicked.connect(self.accept)
+        btns.addWidget(b_reload)
+        btns.addStretch(1)
+        btns.addWidget(b_close)
+        lay.addLayout(btns)
+
+        self.reload()
+
+    def reload(self):
+        self.issues = lint(self.win.portfolio)
+        n_err = sum(1 for i in self.issues if i.level == LEVEL_ERROR)
+        n_warn = sum(1 for i in self.issues if i.level == LEVEL_WARN)
+        n_info = sum(1 for i in self.issues if i.level == LEVEL_INFO)
+        if not self.issues:
+            self.summary.setText("<b>没有发现问题。</b>汇率、金额、快照看起来都正常。")
+        else:
+            self.summary.setText(
+                f"共 <b>{len(self.issues)}</b> 项："
+                f"<span style='color:{self.LEVEL_COLORS[LEVEL_ERROR]}'>错误 {n_err}</span> · "
+                f"<span style='color:{self.LEVEL_COLORS[LEVEL_WARN]}'>警告 {n_warn}</span> · "
+                f"<span style='color:{self.LEVEL_COLORS[LEVEL_INFO]}'>提示 {n_info}</span>"
+                "　（双击一行可跳到对应条目）")
+
+        self.table.setRowCount(len(self.issues))
+        for r, it in enumerate(self.issues):
+            c0 = QTableWidgetItem(it.level)
+            c0.setForeground(QColor(self.LEVEL_COLORS.get(it.level, "#5b6b7c")))
+            self.table.setItem(r, 0, c0)
+            self.table.setItem(r, 1, QTableWidgetItem(it.subject))
+            self.table.setItem(r, 2, QTableWidgetItem(it.message))
+        for col, w in enumerate([70, 150, 480]):
+            self.table.horizontalHeader().resizeSection(col, w)
+        self.table.horizontalHeader().setStretchLastSection(True)
+
+    def _jump(self, row, _col):
+        if 0 <= row < len(self.issues):
+            inv = self.issues[row].inv
+            if inv is not None:
+                self.accept()
+                self.win._select_inv(inv)
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -740,6 +816,7 @@ class MainWindow(QMainWindow):
         tm.addSeparator()
         tm.addAction("估值快照…", self.show_snapshots)
         tm.addAction("统一外币汇率…", self.align_fx)
+        tm.addAction("数据体检…", self.show_lint)
         tm.addSeparator()
         tm.addAction("导出 Excel…", self.export_excel)
         tm.addAction("导入 Excel…", self.import_excel)
@@ -758,6 +835,13 @@ class MainWindow(QMainWindow):
         w = QWidget()
         lay = QVBoxLayout(w)
         lay.setContentsMargins(8, 8, 4, 8)
+
+        self.search_edit = QLineEdit()
+        self.search_edit.setPlaceholderText("搜索名称 / 代码 / 备注 / 标签")
+        self.search_edit.setClearButtonEnabled(True)
+        self.search_edit.setToolTip("只过滤左侧列表，不影响右侧汇总（汇总由“账本”决定范围）。")
+        self.search_edit.textChanged.connect(self._on_search_changed)
+        lay.addWidget(self.search_edit)
 
         book_row = QHBoxLayout()
         book_row.addWidget(QLabel("账本"))
@@ -925,6 +1009,18 @@ class MainWindow(QMainWindow):
         self.book_hint = QLabel("留空=未分账本，可直接输入新账本")
         self.book_hint.setStyleSheet("color:#8a97a6;font-size:11px;")
         form.addWidget(self.book_hint, 4, 2, 1, 2)
+
+        form.addWidget(QLabel("大类"), 5, 0)
+        self.class_combo = QComboBox()
+        self.class_combo.addItem(ASSET_CLASS_UNSET, "")
+        for c in ASSET_CLASSES:
+            self.class_combo.addItem(c, c)
+        self.class_combo.setToolTip("资产大类，用于配置口径统计；留空则按类型与标签推断。")
+        self.class_combo.currentIndexChanged.connect(self._commit_class)
+        form.addWidget(self.class_combo, 5, 1)
+        self.class_hint = QLabel("")
+        self.class_hint.setStyleSheet("color:#8a97a6;font-size:11px;")
+        form.addWidget(self.class_hint, 5, 2, 1, 2)
         lay.addLayout(form)
 
         self.cleared_hint = QLabel(
@@ -1059,6 +1155,11 @@ class MainWindow(QMainWindow):
         self.book_combo.setCurrentIndex(idx)
         self.book_combo.blockSignals(False)
 
+    def _on_search_changed(self):
+        if self._loading:
+            return
+        self.refresh()
+
     def _on_book_changed(self):
         if self._loading:
             return
@@ -1083,6 +1184,18 @@ class MainWindow(QMainWindow):
             idx = idx if idx >= 0 else 0
         self.book_edit.setCurrentIndex(idx)
         self.book_edit.blockSignals(False)
+
+    def _commit_class(self):
+        if self._loading:
+            return
+        inv = self.current_investment()
+        if inv is None:
+            return
+        new = self.class_combo.currentData() or ""
+        if new == inv.asset_class:
+            return
+        inv.asset_class = new
+        self._save_and_refresh()
 
     def _commit_book(self):
         if self._loading:
@@ -1117,6 +1230,12 @@ class MainWindow(QMainWindow):
         self.filter_combo.blockSignals(False)
 
     def _filter_accepts(self, inv: Investment) -> bool:
+        kw = self.search_edit.text().strip().lower()
+        if kw:
+            hay = " ".join([inv.name, inv.note, inv.book, inv.asset_class,
+                            " ".join(inv.tags)]).lower()
+            if kw not in hay:
+                return False
         flt = self.filter_combo.currentData()
         if flt is None:
             return True
@@ -1251,6 +1370,8 @@ class MainWindow(QMainWindow):
                 self.fx_spin.setValue(1.0)
                 self.note_edit.clear()
                 self._fill_book_options("")
+                self.class_combo.setCurrentIndex(0)
+                self.class_hint.setText("")
             else:
                 self.name_edit.setText(inv.name)
                 self.itype_combo.setCurrentText(inv.itype)
@@ -1259,6 +1380,11 @@ class MainWindow(QMainWindow):
                 self.fx_spin.setValue(inv.current_fx)
                 self.note_edit.setText(inv.note)
                 self._fill_book_options(inv.book)
+                idx = self.class_combo.findData(inv.asset_class)
+                self.class_combo.setCurrentIndex(idx if idx >= 0 else 0)
+                self.class_hint.setText(
+                    "（留空按类型推断为 " + infer_asset_class(inv) + "）"
+                    if not inv.asset_class else "")
         finally:
             self._loading = prev
         self._set_editable(inv is not None)
@@ -1316,7 +1442,8 @@ class MainWindow(QMainWindow):
     def _set_editable(self, on: bool):
         self._editable = on
         for w in (self.name_edit, self.itype_combo, self.currency_combo,
-                  self.value_spin, self.note_edit, self.tag_btn, self.book_edit):
+                  self.value_spin, self.note_edit, self.tag_btn, self.book_edit,
+                  self.class_combo):
             w.setEnabled(on)
         for b in (self.btn_tx_add, self.btn_tx_edit, self.btn_tx_del):
             b.setEnabled(on)
@@ -1420,6 +1547,9 @@ class MainWindow(QMainWindow):
         fx_txt = self._fx_summary()
         if fx_txt:
             parts.append(fx_txt)
+        cls_txt = self._class_summary(act)
+        if cls_txt:
+            parts.append(cls_txt)
         if ps_clr is not None:
             parts.append(
                 f"已清仓累计收益: ¥<span style='color:{_pct_color(ps_clr.profit)}'>"
@@ -1651,6 +1781,21 @@ class MainWindow(QMainWindow):
     def manage_tags(self):
         TagManagerDialog(self, self.portfolio).exec()
         self._save_and_refresh()
+
+    def _class_summary(self, act) -> str:
+        total = sum(i.current_value_cny for i in act)
+        if total <= 0:
+            return ""
+        buckets = {}
+        for inv in act:
+            k = infer_asset_class(inv)
+            buckets[k] = buckets.get(k, 0.0) + inv.current_value_cny
+        order = ASSET_CLASSES + [ASSET_CLASS_UNSET]
+        bits = [f"{k} {buckets[k] / total * 100:.1f}%" for k in order if buckets.get(k)]
+        return "大类: " + " · ".join(bits)
+
+    def show_lint(self):
+        LintDialog(self, self).exec()
 
     def _fx_summary(self) -> str:
         """汇总栏的汇率行：同币种汇率一致时显示数值与更新日，超过 7 天标黄提示。"""
