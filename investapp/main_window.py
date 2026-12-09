@@ -18,8 +18,9 @@ from PySide6.QtWidgets import (
 from .calc import InvestmentStats, PortfolioStats
 from .excel_io import export_to_excel, import_from_excel
 from .models import (
-    CURRENCIES, DEFAULT_FX, DEFAULT_TAG_COLOR, INVESTMENT_TYPES, TAG_COLORS,
-    TRANSACTION_TYPES, Portfolio, Investment, Transaction,
+    BOOK_UNNAMED_LABEL, CURRENCIES, DEFAULT_FX, DEFAULT_TAG_COLOR,
+    INVESTMENT_TYPES, TAG_COLORS, TRANSACTION_TYPES, Portfolio, Investment,
+    Transaction,
 )
 
 APP_TITLE = "投资年化收益计算 (XIRR / TWRR)"
@@ -602,6 +603,7 @@ class MainWindow(QMainWindow):
 
         tm = menu.addMenu("工具")
         tm.addAction("标签管理…", self.manage_tags)
+        tm.addAction("账本管理…", self.manage_books)
         tm.addSeparator()
         tm.addAction("导出 Excel…", self.export_excel)
         tm.addAction("导入 Excel…", self.import_excel)
@@ -620,6 +622,17 @@ class MainWindow(QMainWindow):
         w = QWidget()
         lay = QVBoxLayout(w)
         lay.setContentsMargins(8, 8, 4, 8)
+
+        book_row = QHBoxLayout()
+        book_row.addWidget(QLabel("账本"))
+        self.book_combo = QComboBox()
+        self.book_combo.setMinimumWidth(120)
+        self.book_combo.setToolTip(
+            "账本用于把资产分开核算：选中某个账本后，列表与汇总只统计该账本。\n"
+            "标签筛选只影响列表显示，不影响汇总。")
+        self.book_combo.currentIndexChanged.connect(self._on_book_changed)
+        book_row.addWidget(self.book_combo, 1)
+        lay.addLayout(book_row)
 
         flt_row = QHBoxLayout()
         flt_row.addWidget(QLabel("标签筛选"))
@@ -748,6 +761,18 @@ class MainWindow(QMainWindow):
         self.tag_btn = QPushButton("选择标签…")
         self.tag_btn.clicked.connect(self.choose_tags)
         form.addWidget(self.tag_btn, 3, 3)
+
+        form.addWidget(QLabel("账本"), 4, 0)
+        self.book_edit = QComboBox()
+        self.book_edit.setEditable(True)
+        self.book_edit.setInsertPolicy(QComboBox.NoInsert)
+        self.book_edit.setToolTip("留空=未分账本；可直接输入新账本名（如“股票账”“美元账”）。")
+        self.book_edit.currentIndexChanged.connect(self._commit_book)
+        self.book_edit.lineEdit().editingFinished.connect(self._commit_book)
+        form.addWidget(self.book_edit, 4, 1)
+        self.book_hint = QLabel("留空=未分账本，可直接输入新账本")
+        self.book_hint.setStyleSheet("color:#8a97a6;font-size:11px;")
+        form.addWidget(self.book_hint, 4, 2, 1, 2)
         lay.addLayout(form)
 
         self.cleared_hint = QLabel(
@@ -812,6 +837,7 @@ class MainWindow(QMainWindow):
             cur = self._current
             if cur is not None and cur not in self.portfolio.investments:
                 cur = None
+            self._reload_books()
             self._reload_filter()
             cur = self._reload_lists(cur)
             self._current = cur
@@ -830,6 +856,64 @@ class MainWindow(QMainWindow):
             self._update_summary()
         finally:
             self._loading = prev
+
+    def _reload_books(self):
+        """重建账本下拉，尽量保留当前选择。"""
+        cur = self.book_combo.currentData()
+        self.book_combo.blockSignals(True)
+        self.book_combo.clear()
+        self.book_combo.addItem(f"全部账本  ({len(self.portfolio.investments)})", None)
+        for b in self.portfolio.books:
+            self.book_combo.addItem(f"{b}  ({self.portfolio.book_usage(b)})", b)
+        if self.portfolio.has_unnamed_book:
+            self.book_combo.addItem(
+                f"{BOOK_UNNAMED_LABEL}  ({self.portfolio.book_usage('')})", "")
+        idx = 0
+        for i in range(self.book_combo.count()):
+            if self.book_combo.itemData(i) == cur:
+                idx = i
+                break
+        self.book_combo.setCurrentIndex(idx)
+        self.book_combo.blockSignals(False)
+
+    def _on_book_changed(self):
+        if self._loading:
+            return
+        self.refresh()
+
+    def _book_accepts(self, inv: Investment) -> bool:
+        book = self.book_combo.currentData()
+        return book is None or inv.book == book
+
+    def _fill_book_options(self, current: str):
+        """右侧账本下拉：未分账本置顶，其余为已有账本。"""
+        books = self.portfolio.books
+        self.book_edit.blockSignals(True)
+        self.book_edit.clear()
+        self.book_edit.addItem(BOOK_UNNAMED_LABEL, "")
+        self.book_edit.addItems(books)
+        idx = 0
+        if current:
+            if current not in books:
+                self.book_edit.addItem(current)
+            idx = self.book_edit.findText(current)
+            idx = idx if idx >= 0 else 0
+        self.book_edit.setCurrentIndex(idx)
+        self.book_edit.blockSignals(False)
+
+    def _commit_book(self):
+        if self._loading:
+            return
+        inv = self.current_investment()
+        if inv is None:
+            return
+        new = self.book_edit.currentText().strip()
+        if new == BOOK_UNNAMED_LABEL:
+            new = ""
+        if new == inv.book:
+            return
+        inv.book = new
+        self._save_and_refresh()
 
     def _reload_filter(self):
         """重建标签筛选下拉，尽量保留当前选择。"""
@@ -868,9 +952,9 @@ class MainWindow(QMainWindow):
 
     def _reload_lists(self, cur: Investment | None) -> Investment | None:
         active = self._sorted([i for i in self.portfolio.active
-                               if self._filter_accepts(i)])
+                               if self._filter_accepts(i) and self._book_accepts(i)])
         cleared = self._sorted([i for i in self.portfolio.cleared
-                                if self._filter_accepts(i)])
+                                if self._filter_accepts(i) and self._book_accepts(i)])
         sb_active = self.active_list.verticalScrollBar().value()
         sb_cleared = self.cleared_list.verticalScrollBar().value()
 
@@ -881,9 +965,8 @@ class MainWindow(QMainWindow):
             self._fill_list(self.cleared_list, cleared)
             self.active_list.verticalScrollBar().setValue(sb_active)
             self.cleared_list.verticalScrollBar().setValue(sb_cleared)
-            n_act, n_clr = len(self.portfolio.active), len(self.portfolio.cleared)
-            self.active_title.setText(f"投资条目（{n_act}）")
-            self.cleared_title.setText(f"已清仓（{n_clr}）")
+            self.active_title.setText(f"投资条目（{len(active)}）")
+            self.cleared_title.setText(f"已清仓（{len(cleared)}）")
 
             if cur is not None and cur not in self.portfolio.investments:
                 cur = None
@@ -984,6 +1067,7 @@ class MainWindow(QMainWindow):
                 self.value_spin.setValue(0)
                 self.fx_spin.setValue(1.0)
                 self.note_edit.clear()
+                self._fill_book_options("")
             else:
                 self.name_edit.setText(inv.name)
                 self.itype_combo.setCurrentText(inv.itype)
@@ -991,6 +1075,7 @@ class MainWindow(QMainWindow):
                 self.value_spin.setValue(inv.current_value)
                 self.fx_spin.setValue(inv.current_fx)
                 self.note_edit.setText(inv.note)
+                self._fill_book_options(inv.book)
         finally:
             self._loading = prev
         self._set_editable(inv is not None)
@@ -1048,7 +1133,7 @@ class MainWindow(QMainWindow):
     def _set_editable(self, on: bool):
         self._editable = on
         for w in (self.name_edit, self.itype_combo, self.currency_combo,
-                  self.value_spin, self.note_edit, self.tag_btn):
+                  self.value_spin, self.note_edit, self.tag_btn, self.book_edit):
             w.setEnabled(on)
         for b in (self.btn_tx_add, self.btn_tx_edit, self.btn_tx_del):
             b.setEnabled(on)
@@ -1061,7 +1146,7 @@ class MainWindow(QMainWindow):
             return
         st = InvestmentStats(inv, date.today())
         c = inv.currency
-        head = f"<b>{inv.name}</b>  |  {inv.itype}  |  {c}"
+        head = f"<b>{inv.name}</b>  |  {inv.itype}  |  {c}  |  {inv.book_label}"
         if inv.is_cleared:
             head += "  |  <span style='color:#8a6d1f'>已清仓</span>"
         if inv.tags:
@@ -1128,13 +1213,15 @@ class MainWindow(QMainWindow):
 
     def _update_summary(self):
         today = date.today()
-        all_inv = self.portfolio.investments
-        act = self.portfolio.active
-        clr = self.portfolio.cleared
+        all_inv = [i for i in self.portfolio.investments if self._book_accepts(i)]
+        act = [i for i in all_inv if not i.is_cleared]
+        clr = [i for i in all_inv if i.is_cleared]
         ps = PortfolioStats(all_inv, today)
         ps_clr = PortfolioStats(clr, today) if clr else None
+        book = self.book_combo.currentData()
+        title = "投资组合" if book is None else f"账本·{book or BOOK_UNNAMED_LABEL}"
         parts = [
-            f"<b>投资组合</b>  共 {len(all_inv)} 项（持仓 {len(act)} / 已清仓 {len(clr)}）",
+            f"<b>{title}</b>  共 {len(all_inv)} 项（持仓 {len(act)} / 已清仓 {len(clr)}）",
             f"持仓市值: ¥{_fmt_num(ps.total_value_cny)}   "
             f"累计投入: ¥{_fmt_num(ps.paid)}   "
             f"累计收益: ¥<span style='color:{_pct_color(ps.profit)}'>{_fmt_num(ps.profit)}</span> "
@@ -1372,6 +1459,35 @@ class MainWindow(QMainWindow):
         TagManagerDialog(self, self.portfolio).exec()
         self._save_and_refresh()
 
+    def manage_books(self):
+        """账本管理：账本由条目派生，这里只做重命名（未分账本不可改名）。"""
+        books = self.portfolio.books
+        if not books:
+            QMessageBox.information(
+                self, "账本管理",
+                "还没有账本。\n\n在右侧详情的“账本”下拉里直接输入名称"
+                "（如“股票账”“美元账”）即可创建，新建条目会继承当前筛选的账本。")
+            return
+        items = [f"{b}  ({self.portfolio.book_usage(b)} 项)" for b in books]
+        item, ok = QInputDialog.getItem(self, "账本管理", "选择要重命名的账本：",
+                                        items, 0, False)
+        if not ok or not item:
+            return
+        old = books[items.index(item)]
+        new, ok = QInputDialog.getText(self, "重命名账本",
+                                       f"把“{old}”改为（留空取消）：", text=old)
+        if not ok:
+            return
+        new = new.strip()
+        if not new or new == old:
+            return
+        if new in books:
+            QMessageBox.warning(self, "重命名账本", f"账本“{new}”已存在。")
+            return
+        n = self.portfolio.rename_book(old, new)
+        self._save_and_refresh()
+        self.statusBar().showMessage(f"已把“{old}”改名为“{new}”，共 {n} 项", 6000)
+
     # ------------------------------------------------------------ 增删投资
     def add_investment(self):
         n = len(self.portfolio.investments) + 1
@@ -1379,13 +1495,16 @@ class MainWindow(QMainWindow):
         while self.portfolio.find(name):
             n += 1
             name = f"投资{n}"
-        inv = Investment(name=name)
+        inv = Investment(name=name, book=self.book_combo.currentData() or "")
         self.portfolio.add(inv)
         self._current = inv
         self.refresh()
         self.name_edit.setFocus()
         self.name_edit.selectAll()
-        self.statusBar().showMessage(f"已新建“{name}”，填写市值与交易后自动计算收益", 6000)
+        msg = f"已新建“{name}”"
+        if inv.book:
+            msg += f"（账本：{inv.book}）"
+        self.statusBar().showMessage(msg + "，填写市值与交易后自动计算收益", 6000)
 
     def delete_investment(self):
         inv = self._selected_or_warn()

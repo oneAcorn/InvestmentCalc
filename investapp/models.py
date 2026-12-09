@@ -25,6 +25,11 @@ MONEY_OUT = {"卖出", "赎回", "取出", "分红", "利息"}
 # 现金收入：属于“收回”，但性质是持仓产生的现金流，需要单独统计
 CASH_INCOME = {"分红", "利息"}
 
+# 账本：把资产按“账户/用途”分开核算（股票账、美元账、存款账…）。
+# 空字符串表示未分账本，界面显示为“未分账本”。
+BOOK_UNNAMED = ""
+BOOK_UNNAMED_LABEL = "未分账本"
+
 DEFAULT_FX = {"CNY": 1.0, "USD": 7.20, "HKD": 0.92, "EUR": 7.80, "JPY": 0.048, "GBP": 9.10}
 
 # 标签可选颜色（新建标签时按顺序取默认值，用户可改）
@@ -94,6 +99,11 @@ class Investment:
     note: str = ""
     tags: List[str] = field(default_factory=list)   # 关联的标签名（可多个）
     transactions: List[Transaction] = field(default_factory=list)
+    book: str = ""                # 所属账本；空=未分账本
+
+    @property
+    def book_label(self) -> str:
+        return self.book or BOOK_UNNAMED_LABEL
 
     @property
     def current_value_cny(self) -> float:
@@ -115,6 +125,7 @@ class Investment:
             "current_value": self.current_value,
             "current_fx": self.current_fx,
             "note": self.note,
+            "book": self.book,
             "tags": list(self.tags),
             "transactions": [
                 {
@@ -153,6 +164,7 @@ class Investment:
             note=d.get("note", ""),
             tags=[str(x) for x in (d.get("tags") or []) if str(x).strip()],
             transactions=txs,
+            book=str(d.get("book") or "").strip(),
         )
 
 
@@ -262,6 +274,36 @@ class Portfolio:
 
     def tag_usage(self, name: str) -> int:
         return sum(1 for inv in self.investments if name in inv.tags)
+
+    # ------------------------------------------------------------ 账本
+    @property
+    def books(self) -> List[str]:
+        """账本列表：从条目上派生（按首次出现顺序），未分账本(空)不在此列。"""
+        out: List[str] = []
+        for inv in self.investments:
+            b = inv.book.strip()
+            if b and b not in out:
+                out.append(b)
+        return out
+
+    def book_usage(self, name: str) -> int:
+        return sum(1 for inv in self.investments if inv.book == name)
+
+    @property
+    def has_unnamed_book(self) -> bool:
+        return any(not inv.book for inv in self.investments)
+
+    def rename_book(self, old: str, new: str) -> int:
+        """把 old 账本下的条目全部改到 new；返回改动条数（new 为空则不改）。"""
+        new = (new or "").strip()
+        if not new or new == old:
+            return 0
+        n = 0
+        for inv in self.investments:
+            if inv.book == old:
+                inv.book = new
+                n += 1
+        return n
 
     def to_dict(self) -> dict:
         return {"base_currency": BASE_CURRENCY,

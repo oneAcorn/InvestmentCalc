@@ -219,3 +219,5 @@ __marimo__/
 logs/
 portfolio.json
 .workbuddy/
+*.bak
+snapshots/

@@ -15,7 +15,7 @@ from .models import (BASE_CURRENCY, CURRENCIES, DEFAULT_TAG_COLOR,
 HEADER_FILL = PatternFill("solid", fgColor="305496")
 HEADER_FONT = Font(color="FFFFFF", bold=True)
 
-INV_HEADERS = ["名称", "类型", "币种", "当前市值(条目币种)", "当前汇率", "备注", "标签"]
+INV_HEADERS = ["名称", "类型", "币种", "当前市值(条目币种)", "当前汇率", "备注", "标签", "账本"]
 TX_HEADERS = ["投资名称", "日期", "类型", "金额(条目币种)", "汇率",
               "当日持仓市值(条目币种,可选)", "备注"]
 TAG_HEADERS = ["标签名称", "颜色", "引用条目数"]
@@ -38,6 +38,8 @@ NOTE_LINES = [
     "投资 sheet 每行一个投资条目；交易 sheet 通过“投资名称”关联。",
     "标签 sheet 记录标签名称与颜色(十六进制)；投资 sheet 的“标签”列按(条目内)先后顺序"
     "列出多个标签，第一个即“按标签排序”的分组标签。",
+    "“账本”列用于按账户/用途分开核算（如“股票账”“美元账”“存款账”），留空表示未分账本；"
+    "账本列表由条目派生，不需要单独维护。",
     "设置 sheet 记录界面偏好，如“按标签排序”是/否。",
     "",
     "类型取值: " + "、".join(INVESTMENT_TYPES),
@@ -67,7 +69,7 @@ def export_to_excel(path: str, portfolio: Portfolio) -> None:
     for inv in portfolio.investments:
         ws_inv.append([inv.name, inv.itype, inv.currency,
                        inv.current_value, inv.current_fx, inv.note,
-                       "、".join(inv.tags)])
+                       "、".join(inv.tags), inv.book])
     _style_header(ws_inv, len(INV_HEADERS))
 
     ws_tag = wb.create_sheet("标签")
@@ -97,7 +99,7 @@ def export_to_excel(path: str, portfolio: Portfolio) -> None:
         ws_note.cell(row=i, column=1, value=line)
     ws_note.column_dimensions["A"].width = 80
 
-    for ws, widths in ((ws_inv, [22, 14, 8, 20, 12, 30, 24]),
+    for ws, widths in ((ws_inv, [22, 14, 8, 20, 12, 30, 24, 14]),
                        (ws_tag, [20, 12, 14]),
                        (ws_set, [18, 10]),
                        (ws_tx, [22, 12, 10, 18, 10, 24, 30])):
@@ -153,6 +155,7 @@ def import_from_excel(path: str) -> Portfolio:
             current_fx=float(r[4]) if r[4] else 1.0,
             note=str(r[5]).strip() if len(r) > 5 and r[5] else "",
             tags=_split_tags(r[6]) if len(r) > 6 else [],
+            book=str(r[7]).strip() if len(r) > 7 and r[7] else "",
         ))
 
     if "交易" in wb.sheetnames:
