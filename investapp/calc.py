@@ -215,6 +215,7 @@ class PortfolioStats:
 
         self.twrr = None  # 组合级 TWRR 需逐日估值，未提供时不做组合级估算
 
+
     def _xirr(self, dates, flows, end_value):
         if not dates:
             return None
@@ -246,4 +247,78 @@ class PortfolioStats:
                 if days is not None and not 0 <= (self.valuation_date - t.date).days <= days:
                     continue
                 total += t.amount * t.fx
+        return total
+
+
+# ---------------------------------------------------------------- 快照序列
+class SnapshotStats:
+    """基于估值快照的时间加权收益（TWRR）与最大回撤。
+
+    口径：
+      · 区间收益 r = V_end / (V_start + 区间净投入) - 1，即假设新增资金在区间初投入；
+      · TWRR 由各区间收益连乘后按日历天数年化；
+      · 回撤画在“连乘净值曲线”上，剔除资金进出的影响；
+      · book=None 取全部账本合计，否则只取该账本（要求该快照里有这个账本）。
+    """
+
+    def __init__(self, portfolio, book: Optional[str] = None):
+        self.book = book
+        pts = []
+        for s in portfolio.snapshots:
+            if book is None:
+                pts.append((s.date, s.total))
+            elif book in s.values:
+                pts.append((s.date, s.values[book]))
+        pts.sort(key=lambda x: x[0])
+        self.points = pts
+        self.start = pts[0][0] if pts else None
+        self.end = pts[-1][0] if pts else None
+        self.n_points = len(pts)
+
+        flows: dict = {}
+        for inv in portfolio.investments:
+            if book is not None and inv.book != book:
+                continue
+            for t in inv.transactions:
+                flows[t.date] = flows.get(t.date, 0.0) + t.signed_cny
+        self.flows = flows
+
+        self.returns = []          # [(date, 区间收益, 连乘净值)]
+        self.twrr = None
+        self.tot_return = None
+        self.mdd = None
+        if len(pts) < 2:
+            return
+
+        index = 1.0
+        peak = 1.0
+        mdd = 0.0
+        for i in range(1, len(pts)):
+            d0, v0 = pts[i - 1]
+            d1, v1 = pts[i]
+            inflow = -sum(a for d, a in flows.items() if d0 < d <= d1)
+            base = v0 + inflow
+            if base <= 0:
+                self.returns.append((d1, None, index))
+                continue
+            r = v1 / base - 1.0
+            index *= (1.0 + r)
+            peak = max(peak, index)
+            if peak > 0:
+                mdd = min(mdd, index / peak - 1.0)
+            self.returns.append((d1, r, index))
+
+        self.tot_return = index - 1.0
+        self.mdd = mdd
+        days = (pts[-1][0] - pts[0][0]).days
+        if days > 0 and index > 0:
+            self.twrr = index ** (365.0 / days) - 1.0
+
+    def cum_invested(self, upto: Optional[date] = None) -> float:
+        """截至某日的累计净投入（投入为正；不含该日之后的流水）。"""
+        total = 0.0
+        for d, a in self.flows.items():
+            if upto is not None and d > upto:
+                continue
+            total -= a
         return total

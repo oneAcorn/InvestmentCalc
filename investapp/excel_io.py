@@ -9,8 +9,8 @@ from openpyxl.styles import Font, PatternFill, Alignment
 from openpyxl.utils import get_column_letter
 
 from .models import (BASE_CURRENCY, CURRENCIES, DEFAULT_TAG_COLOR,
-                     INVESTMENT_TYPES, Portfolio, Investment, Transaction, Tag,
-                     normalize_itype, parse_date)
+                     INVESTMENT_TYPES, Portfolio, Investment, Snapshot,
+                     Transaction, Tag, normalize_itype, parse_date)
 
 HEADER_FILL = PatternFill("solid", fgColor="305496")
 HEADER_FONT = Font(color="FFFFFF", bold=True)
@@ -20,6 +20,7 @@ TX_HEADERS = ["投资名称", "日期", "类型", "金额(条目币种)", "汇�
               "当日持仓市值(条目币种,可选)", "备注"]
 TAG_HEADERS = ["标签名称", "颜色", "引用条目数"]
 SET_HEADERS = ["项目", "值"]
+SNAP_HEADERS = ["日期", "账本", "市值(人民币)"]
 
 TAG_SPLIT = re.compile(r"[,，、;；\s]+")
 
@@ -40,7 +41,9 @@ NOTE_LINES = [
     "列出多个标签，第一个即“按标签排序”的分组标签。",
     "“账本”列用于按账户/用途分开核算（如“股票账”“美元账”“存款账”），留空表示未分账本；"
     "账本列表由条目派生，不需要单独维护。",
-    "设置 sheet 记录界面偏好，如“按标签排序”是/否。",
+    "设置 sheet 记录界面偏好，如“按标签排序”是/否、估值日、各币种汇率更新日。",
+    "快照 sheet 每行 = 日期 + 账本 + 当日市值(人民币)；用于计算时间加权收益与最大回撤。"
+    "账本留空或写“未分账本”表示未分账本。",
     "",
     "类型取值: " + "、".join(INVESTMENT_TYPES),
     "币种取值: " + "、".join(CURRENCIES),
@@ -81,7 +84,21 @@ def export_to_excel(path: str, portfolio: Portfolio) -> None:
     ws_set = wb.create_sheet("设置")
     ws_set.append(SET_HEADERS)
     ws_set.append(["按标签排序", "是" if portfolio.sort_by_tag else "否"])
+    ws_set.append(["估值日", portfolio.valuation_date.isoformat()
+                   if portfolio.valuation_date else ""])
+    ws_set.append(["汇率更新日", ";".join(
+        f"{k}={v.isoformat()}" for k, v in portfolio.fx_updated.items())])
     _style_header(ws_set, len(SET_HEADERS))
+
+    ws_snap = wb.create_sheet("快照")
+    ws_snap.append(SNAP_HEADERS)
+    for s in portfolio.snapshots:
+        for book, v in s.values.items():
+            ws_snap.append([s.date, book or "未分账本", v])
+    _style_header(ws_snap, len(SNAP_HEADERS))
+    for row in ws_snap.iter_rows(min_row=2, min_col=1, max_col=1):
+        for cell in row:
+            cell.number_format = "yyyy-mm-dd"
 
     ws_tx = wb.create_sheet("交易")
     ws_tx.append(TX_HEADERS)
@@ -101,7 +118,8 @@ def export_to_excel(path: str, portfolio: Portfolio) -> None:
 
     for ws, widths in ((ws_inv, [22, 14, 8, 20, 12, 30, 24, 14]),
                        (ws_tag, [20, 12, 14]),
-                       (ws_set, [18, 10]),
+                       (ws_set, [18, 40]),
+                       (ws_snap, [14, 18, 18]),
                        (ws_tx, [22, 12, 10, 18, 10, 24, 30])):
         for i, w in enumerate(widths, start=1):
             ws.column_dimensions[get_column_letter(i)].width = w
@@ -115,12 +133,30 @@ def import_from_excel(path: str) -> Portfolio:
         raise ValueError("Excel 中缺少“投资”工作表")
 
     sort_by_tag = False
+    valuation_date = None
+    fx_updated: dict = {}
     if "设置" in wb.sheetnames:
         for r in wb["设置"].iter_rows(min_row=2, values_only=True):
             if not r or r[0] in (None, ""):
                 continue
-            if str(r[0]).strip() == "按标签排序":
-                sort_by_tag = str(r[1]).strip() in ("是", "真", "True", "true", "1", "yes", "Y")
+            key = str(r[0]).strip()
+            val = str(r[1]).strip() if len(r) > 1 and r[1] else ""
+            if key == "按标签排序":
+                sort_by_tag = val in ("是", "真", "True", "true", "1", "yes", "Y")
+            elif key == "估值日" and val:
+                try:
+                    valuation_date = parse_date(val)
+                except (TypeError, ValueError):
+                    pass
+            elif key == "汇率更新日" and val:
+                for part in val.split(";"):
+                    if "=" not in part:
+                        continue
+                    k, v = part.split("=", 1)
+                    try:
+                        fx_updated[k.strip()] = parse_date(v.strip())
+                    except (TypeError, ValueError):
+                        continue
 
     tags: list[Tag] = []
     if "标签" in wb.sheetnames:
@@ -177,7 +213,25 @@ def import_from_excel(path: str) -> Portfolio:
                 holding_value=hval, note=note,
             ))
 
-    pf = Portfolio(investments, tags, sort_by_tag)
+    snapshots = []
+    if "快照" in wb.sheetnames:
+        by_date: dict = {}
+        for r in wb["快照"].iter_rows(min_row=2, values_only=True):
+            if not r or r[0] in (None, ""):
+                continue
+            try:
+                d = _to_date(r[0])
+                value = float(r[2]) if len(r) > 2 and r[2] is not None else 0.0
+            except (TypeError, ValueError):
+                continue
+            raw_book = str(r[1]).strip() if len(r) > 1 and r[1] else ""
+            book = "" if raw_book in ("", "未分账本") else raw_book
+            by_date.setdefault(d, {})[book] = value
+        snapshots = [Snapshot(d, vals) for d, vals in sorted(by_date.items())]
+
+    pf = Portfolio(investments, tags, sort_by_tag,
+                   valuation_date=valuation_date, snapshots=snapshots,
+                   fx_updated=fx_updated)
     # 标签 sheet 缺失或未覆盖时，按条目上出现的名称补建标签
     known = {t.name for t in pf.tags}
     for inv in pf.investments:

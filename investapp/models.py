@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from datetime import date
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 BASE_CURRENCY = "CNY"
 
@@ -168,13 +168,54 @@ class Investment:
         )
 
 
+@dataclass
+class Snapshot:
+    """单日估值快照：记录每个账本当日的市值（人民币）。
+
+    只存市值，不存净投入——净投入可由交易流水按日期重算，避免两处口径打架。
+    """
+    date: date
+    values: Dict[str, float] = field(default_factory=dict)   # 账本(空=未分账本) -> 市值
+
+    @property
+    def total(self) -> float:
+        return sum(self.values.values())
+
+    def value_of(self, book: Optional[str]) -> float:
+        """book=None 取全部账本合计。"""
+        return self.total if book is None else self.values.get(book, 0.0)
+
+    def to_dict(self) -> dict:
+        return {"date": self.date.isoformat(),
+                "values": {k: round(v, 2) for k, v in self.values.items()}}
+
+    @staticmethod
+    def from_dict(d: dict) -> "Snapshot":
+        vals = {}
+        for k, v in (d.get("values") or {}).items():
+            try:
+                vals[str(k)] = float(v)
+            except (TypeError, ValueError):
+                continue
+        return Snapshot(parse_date(d["date"]), vals)
+
+
 class Portfolio:
     def __init__(self, investments: Optional[List[Investment]] = None,
                  tags: Optional[List[Tag]] = None,
-                 sort_by_tag: bool = False):
+                 sort_by_tag: bool = False,
+                 valuation_date: Optional[date] = None,
+                 snapshots: Optional[List["Snapshot"]] = None,
+                 fx_updated: Optional[Dict[str, date]] = None):
         self.investments: List[Investment] = investments if investments is not None else []
         self.tags: List[Tag] = tags if tags is not None else []
         self.sort_by_tag: bool = bool(sort_by_tag)   # 界面偏好：列表按标签排序
+        # 估值日：所有统计以它为准；None 表示按当天处理（载入时补成 today）
+        self.valuation_date: Optional[date] = valuation_date
+        self.snapshots: List["Snapshot"] = sorted(
+            snapshots or [], key=lambda s: s.date)
+        # 各币种汇率最后一次更新的日期
+        self.fx_updated: Dict[str, date] = dict(fx_updated or {})
 
     def find(self, name: str) -> Optional[Investment]:
         for inv in self.investments:
@@ -305,17 +346,74 @@ class Portfolio:
                 n += 1
         return n
 
+    # ------------------------------------------------------------ 估值快照
+    def values_by_book(self) -> Dict[str, float]:
+        """当前各账本市值（人民币）；未分账本记在空串键下。"""
+        out: Dict[str, float] = {}
+        for inv in self.investments:
+            key = inv.book
+            out[key] = out.get(key, 0.0) + inv.current_value_cny
+        return out
+
+    def record_snapshot(self, d: date) -> Snapshot:
+        """记录/更新某日快照（同日重复调用=覆盖，保留当日最后一次估值）。"""
+        snap = Snapshot(d, self.values_by_book())
+        self.upsert_snapshot(snap)
+        return snap
+
+    def upsert_snapshot(self, snap: Snapshot) -> None:
+        for i, s in enumerate(self.snapshots):
+            if s.date == snap.date:
+                self.snapshots[i] = snap
+                return
+        self.snapshots.append(snap)
+        self.snapshots.sort(key=lambda s: s.date)
+
+    def snapshot(self, d: date) -> Optional[Snapshot]:
+        for s in self.snapshots:
+            if s.date == d:
+                return s
+        return None
+
+    def remove_snapshot(self, d: date) -> bool:
+        n = len(self.snapshots)
+        self.snapshots = [s for s in self.snapshots if s.date != d]
+        return len(self.snapshots) != n
+
     def to_dict(self) -> dict:
         return {"base_currency": BASE_CURRENCY,
                 "sort_by_tag": self.sort_by_tag,
+                "valuation_date": (self.valuation_date.isoformat()
+                                   if self.valuation_date else None),
+                "fx_updated": {k: v.isoformat() for k, v in self.fx_updated.items()},
                 "tags": [t.to_dict() for t in self.tags],
-                "investments": [i.to_dict() for i in self.investments]}
+                "investments": [i.to_dict() for i in self.investments],
+                "snapshots": [s.to_dict() for s in self.snapshots]}
 
     @staticmethod
     def from_dict(d: dict) -> "Portfolio":
         tags = [Tag.from_dict(x) for x in (d.get("tags") or [])]
         invs = [Investment.from_dict(x) for x in d.get("investments", [])]
-        pf = Portfolio(invs, tags, bool(d.get("sort_by_tag", False)))
+        vd = d.get("valuation_date")
+        try:
+            valuation_date = parse_date(vd) if vd else None
+        except (TypeError, ValueError):
+            valuation_date = None
+        snaps = []
+        for sd in (d.get("snapshots") or []):
+            try:
+                snaps.append(Snapshot.from_dict(sd))
+            except (KeyError, TypeError, ValueError):
+                continue
+        fx_updated: Dict[str, date] = {}
+        for k, v in (d.get("fx_updated") or {}).items():
+            try:
+                fx_updated[str(k)] = parse_date(v)
+            except (TypeError, ValueError):
+                continue
+        pf = Portfolio(invs, tags, bool(d.get("sort_by_tag", False)),
+                       valuation_date=valuation_date, snapshots=snaps,
+                       fx_updated=fx_updated)
         # 兼容旧数据：条目上出现但标签表里没有的名称自动补建
         known = {t.name for t in pf.tags}
         for inv in pf.investments:

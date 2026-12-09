@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (
 )
 
 from .backup import daily_snapshot, list_backups, make_bak, restore
-from .calc import InvestmentStats, PortfolioStats
+from .calc import InvestmentStats, PortfolioStats, SnapshotStats
 from .excel_io import export_to_excel, import_from_excel
 from .models import (
     BOOK_UNNAMED_LABEL, CURRENCIES, DEFAULT_FX, DEFAULT_TAG_COLOR,
@@ -577,6 +577,136 @@ class TagSelectDialog(QDialog):
         self._render(order, states)
 
 
+class SnapshotDialog(QDialog):
+    """估值快照：每日市值序列 + TWRR + 最大回撤，可按账本看。"""
+
+    def __init__(self, parent, window):
+        super().__init__(parent)
+        self.win = window
+        self.setWindowTitle("估值快照")
+        self.resize(620, 500)
+        lay = QVBoxLayout(self)
+
+        row = QHBoxLayout()
+        row.addWidget(QLabel("范围"))
+        self.scope = QComboBox()
+        self.scope.setMinimumWidth(180)
+        self.scope.currentIndexChanged.connect(lambda *_: self.reload())
+        row.addWidget(self.scope, 1)
+        lay.addLayout(row)
+
+        self.stats = QLabel()
+        self.stats.setWordWrap(True)
+        self.stats.setTextFormat(Qt.RichText)
+        self.stats.setStyleSheet(
+            "background:#eef4fb;border:1px solid #b8cfe0;padding:8px;border-radius:4px;")
+        lay.addWidget(self.stats)
+
+        self.table = QTableWidget(0, 4)
+        self.table.setHorizontalHeaderLabels(
+            ["日期", "市值(人民币)", "累计净投入", "账面收益"])
+        self.table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.table.setSelectionBehavior(QTableWidget.SelectRows)
+        lay.addWidget(self.table, 1)
+
+        btns = QHBoxLayout()
+        b_rec = QPushButton("记录/更新当日")
+        b_del = QPushButton("删除选中")
+        b_close = QPushButton("关闭")
+        b_rec.clicked.connect(self.record_today)
+        b_del.clicked.connect(self.delete_selected)
+        b_close.clicked.connect(self.accept)
+        btns.addWidget(b_rec)
+        btns.addWidget(b_del)
+        btns.addStretch(1)
+        btns.addWidget(b_close)
+        lay.addLayout(btns)
+
+        self._reload_scopes()
+        self.reload()
+
+    def _reload_scopes(self):
+        cur = self.scope.currentData()
+        pf = self.win.portfolio
+        self.scope.blockSignals(True)
+        self.scope.clear()
+        self.scope.addItem(f"全部账本（{len(pf.snapshots)} 天）", None)
+        for b in pf.books:
+            self.scope.addItem(b, b)
+        if pf.has_unnamed_book:
+            self.scope.addItem(BOOK_UNNAMED_LABEL, "")
+        idx = 0
+        for i in range(self.scope.count()):
+            if self.scope.itemData(i) == cur:
+                idx = i
+                break
+        self.scope.setCurrentIndex(idx)
+        self.scope.blockSignals(False)
+
+    def reload(self):
+        pf = self.win.portfolio
+        book = self.scope.currentData()
+        st = SnapshotStats(pf, book)
+        label = "全部账本" if book is None else (book or BOOK_UNNAMED_LABEL)
+        if st.n_points < 2:
+            self.stats.setText(
+                f"<b>{label}</b>：已有 {st.n_points} 个快照日。"
+                "至少要有两个不同日期的快照才能算 TWRR 与回撤——"
+                "每天首次保存会自动记一条，用几天就有了；也可以手动“记录/更新当日”。")
+        else:
+            end_value = st.points[-1][1]
+            invested = st.cum_invested(st.end)
+            days = (st.end - st.start).days
+            self.stats.setText(
+                f"<b>{label}</b>　{st.start.isoformat()} → {st.end.isoformat()}"
+                f"（{days} 天，{st.n_points} 个快照）<br>"
+                f"TWRR(年化): <b style='color:{_pct_color(st.twrr)}'>{_fmt_pct(st.twrr)}</b>"
+                f"　|　区间累计: <span style='color:{_pct_color(st.tot_return)}'>"
+                f"{_fmt_pct(st.tot_return)}</span>"
+                f"　|　最大回撤: <span style='color:{_pct_color(st.mdd)}'>"
+                f"{_fmt_pct(st.mdd)}</span><br>"
+                f"期末市值: ¥{_fmt_num(end_value)}　累计净投入: ¥{_fmt_num(invested)}"
+                f"　账面收益: <span style='color:{_pct_color(end_value - invested)}'>"
+                f"¥{_fmt_num(end_value - invested)}</span>")
+
+        self.table.setRowCount(len(st.points))
+        for r, (d, v) in enumerate(reversed(st.points)):
+            invested = st.cum_invested(d)
+            self.table.setItem(r, 0, QTableWidgetItem(d.isoformat()))
+            self.table.setItem(r, 1, QTableWidgetItem(_fmt_num(v)))
+            self.table.setItem(r, 2, QTableWidgetItem(_fmt_num(invested)))
+            item = QTableWidgetItem(_fmt_num(v - invested))
+            item.setForeground(QColor(_pct_color(v - invested)))
+            self.table.setItem(r, 3, item)
+            self.table.item(r, 0).setData(Qt.UserRole, d.isoformat())
+        for col, w in enumerate([110, 150, 150, 150]):
+            self.table.horizontalHeader().resizeSection(col, w)
+        self.table.horizontalHeader().setStretchLastSection(True)
+
+    def record_today(self):
+        d = self.win._val_date()
+        self.win.portfolio.record_snapshot(d)
+        self.win._auto_save()
+        self._reload_scopes()
+        self.reload()
+
+    def delete_selected(self):
+        row = self.table.currentRow()
+        if row < 0:
+            QMessageBox.information(self, "删除快照", "请先选中一行。")
+            return
+        iso = self.table.item(row, 0).data(Qt.UserRole)
+        d = date.fromisoformat(iso)
+        ret = QMessageBox.question(self, "确认", f"删除 {iso} 的估值快照？",
+                                   QMessageBox.Yes | QMessageBox.No)
+        if ret != QMessageBox.Yes:
+            return
+        self.win.portfolio.remove_snapshot(d)
+        self.win._auto_save(record_snapshot=False)   # 删除后不要又被自动补回来
+        self._reload_scopes()
+        self.reload()
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -607,6 +737,9 @@ class MainWindow(QMainWindow):
         tm = menu.addMenu("工具")
         tm.addAction("标签管理…", self.manage_tags)
         tm.addAction("账本管理…", self.manage_books)
+        tm.addSeparator()
+        tm.addAction("估值快照…", self.show_snapshots)
+        tm.addAction("统一外币汇率…", self.align_fx)
         tm.addSeparator()
         tm.addAction("导出 Excel…", self.export_excel)
         tm.addAction("导入 Excel…", self.import_excel)
@@ -710,6 +843,22 @@ class MainWindow(QMainWindow):
         w = QWidget()
         lay = QVBoxLayout(w)
         lay.setContentsMargins(4, 8, 8, 8)
+
+        date_bar = QHBoxLayout()
+        date_bar.addWidget(QLabel("估值日"))
+        self.date_edit = QDateEdit()
+        self.date_edit.setCalendarPopup(True)
+        self.date_edit.setDisplayFormat("yyyy-MM-dd")
+        self.date_edit.setToolTip(
+            "所有统计以该日期为准。改成历史日期可回看当时的结论（配合估值快照）；\n"
+            "只有估值日为今天时，保存才会自动记录当日快照。")
+        self.date_edit.dateChanged.connect(self._on_date_changed)
+        date_bar.addWidget(self.date_edit)
+        self.btn_today = QPushButton("回到今天")
+        self.btn_today.clicked.connect(self._goto_today)
+        date_bar.addWidget(self.btn_today)
+        date_bar.addStretch(1)
+        lay.addLayout(date_bar)
 
         self.summary_label = QLabel()
         self.summary_label.setWordWrap(True)
@@ -832,6 +981,36 @@ class MainWindow(QMainWindow):
     def current_investment(self) -> Investment | None:
         return self._current
 
+    # ------------------------------------------------------------ 估值日
+    def _val_date(self) -> date:
+        return self.portfolio.valuation_date or date.today()
+
+    def _sync_date_edit(self):
+        d = self._val_date()
+        prev = self._loading
+        self._loading = True
+        try:
+            self.date_edit.setDate(QDate(d.year, d.month, d.day))
+        finally:
+            self._loading = prev
+
+    def _set_val_date(self, d: date):
+        if self.portfolio.valuation_date == d:
+            return
+        self.portfolio.valuation_date = d
+        self._auto_save()
+        self._show_detail(self._current)
+
+    def _on_date_changed(self, qd: QDate):
+        if self._loading:
+            return
+        self._set_val_date(date(qd.year(), qd.month(), qd.day()))
+
+    def _goto_today(self):
+        d = date.today()
+        self._sync_date_edit()
+        self._set_val_date(d)
+
     # ------------------------------------------------------------ 刷新
     def refresh(self):
         """完整刷新：重建列表、表单、统计、交易表。用于结构性变化。"""
@@ -840,6 +1019,7 @@ class MainWindow(QMainWindow):
             cur = self._current
             if cur is not None and cur not in self.portfolio.investments:
                 cur = None
+            self._sync_date_edit()
             self._reload_books()
             self._reload_filter()
             cur = self._reload_lists(cur)
@@ -1021,7 +1201,7 @@ class MainWindow(QMainWindow):
 
     def _decorate_item(self, item: QListWidgetItem, inv: Investment):
         """填充条目右侧摘要文字/颜色与提示。"""
-        st = InvestmentStats(inv, date.today())
+        st = InvestmentStats(inv, self._val_date())
         if inv.is_cleared:
             text = f"{_fmt_num(st.profit)}  {_fmt_pct(st.simple_return)}"
             item.setData(Qt.UserRole + 1, text)
@@ -1147,7 +1327,7 @@ class MainWindow(QMainWindow):
             self.stats_label.setText(
                 "请在左侧新建投资条目，然后在右侧填写交易记录和当前市值。")
             return
-        st = InvestmentStats(inv, date.today())
+        st = InvestmentStats(inv, self._val_date())
         c = inv.currency
         head = f"<b>{inv.name}</b>  |  {inv.itype}  |  {c}  |  {inv.book_label}"
         if inv.is_cleared:
@@ -1215,7 +1395,7 @@ class MainWindow(QMainWindow):
         header.setStretchLastSection(True)
 
     def _update_summary(self):
-        today = date.today()
+        today = self._val_date()
         all_inv = [i for i in self.portfolio.investments if self._book_accepts(i)]
         act = [i for i in all_inv if not i.is_cleared]
         clr = [i for i in all_inv if i.is_cleared]
@@ -1237,6 +1417,9 @@ class MainWindow(QMainWindow):
             parts.append(
                 f"近12个月现金收入(分红+利息): ¥{_fmt_num(ps.cash_income_12m_cny)}"
                 f"（占在仓市值 {_fmt_pct(ps.cash_yield_12m)}）")
+        fx_txt = self._fx_summary()
+        if fx_txt:
+            parts.append(fx_txt)
         if ps_clr is not None:
             parts.append(
                 f"已清仓累计收益: ¥<span style='color:{_pct_color(ps_clr.profit)}'>"
@@ -1413,9 +1596,14 @@ class MainWindow(QMainWindow):
         return os.path.normpath(os.path.join(
             os.path.dirname(os.path.abspath(__file__)), "..", "portfolio.json"))
 
-    def _auto_save(self):
+    def _auto_save(self, record_snapshot: bool = True):
         path = self.data_path or self._default_data_path()
         try:
+            today = date.today()
+            # 只在“看今天”时记录快照：历史日期不改写当日数据
+            if record_snapshot and self.portfolio.valuation_date in (None, today):
+                self.portfolio.valuation_date = today
+                self.portfolio.record_snapshot(today)
             make_bak(path)                 # 保存前保留上一版，改错了可回滚
             self.portfolio.save_json(path)
             daily_snapshot(path)           # 每天首份保存后的状态归档一份
@@ -1463,6 +1651,73 @@ class MainWindow(QMainWindow):
     def manage_tags(self):
         TagManagerDialog(self, self.portfolio).exec()
         self._save_and_refresh()
+
+    def _fx_summary(self) -> str:
+        """汇总栏的汇率行：同币种汇率一致时显示数值与更新日，超过 7 天标黄提示。"""
+        curs = []
+        for inv in self.portfolio.investments:
+            if inv.currency != "CNY" and inv.currency not in curs:
+                curs.append(inv.currency)
+        bits = []
+        real_today = date.today()
+        for cur in curs:
+            items = [i for i in self.portfolio.investments if i.currency == cur]
+            rates = {round(i.current_fx, 6) for i in items}
+            if len(rates) == 1:
+                txt = f"{cur} {rates.pop():.4f}"
+            else:
+                txt = f"<span style='color:#c0392b'>{cur} 汇率不一致</span>"
+            upd = self.portfolio.fx_updated.get(cur)
+            if upd:
+                age = (real_today - upd).days
+                stamp = f"{upd.month:02d}-{upd.day:02d}"
+                if age > 7:
+                    txt += (f"<span style='color:#c0392b'>（{stamp} 更新，"
+                            f"{age} 天前）</span>")
+                else:
+                    txt += f"（{stamp} 更新）"
+            bits.append(txt)
+        return "汇率: " + "  ".join(bits) if bits else ""
+
+    def apply_fx(self, currency: str, rate: float) -> int:
+        """把某币种的全部条目汇率统一为 rate，并记录更新日；返回改动条数。"""
+        if currency == "CNY" or rate <= 0:
+            return 0
+        items = [i for i in self.portfolio.investments if i.currency == currency]
+        for inv in items:
+            inv.current_fx = rate
+        self.portfolio.fx_updated[currency] = date.today()
+        return len(items)
+
+    def align_fx(self):
+        """把同一币种的所有条目统一到一个汇率，并记录更新日。"""
+        curs = []
+        for inv in self.portfolio.investments:
+            if inv.currency != "CNY" and inv.currency not in curs:
+                curs.append(inv.currency)
+        if not curs:
+            QMessageBox.information(self, "统一外币汇率", "当前没有外币条目。")
+            return
+        cur, ok = QInputDialog.getItem(self, "统一外币汇率", "选择币种：",
+                                       curs, 0, False)
+        if not ok or not cur:
+            return
+        items = [i for i in self.portfolio.investments if i.currency == cur]
+        cur_rate = items[0].current_fx
+        rate, ok = QInputDialog.getDouble(
+            self, "统一外币汇率",
+            f"1 {cur} = ? 人民币（将应用到 {len(items)} 个条目）：",
+            cur_rate, 0.0001, 100000.0, 4)
+        if not ok:
+            return
+        n = self.apply_fx(cur, rate)
+        self._auto_save()
+        self.refresh()
+        self.statusBar().showMessage(
+            f"已把 {n} 个 {cur} 条目的汇率统一为 {rate:.4f}", 8000)
+
+    def show_snapshots(self):
+        SnapshotDialog(self, self).exec()
 
     def manage_books(self):
         """账本管理：账本由条目派生，这里只做重命名（未分账本不可改名）。"""
