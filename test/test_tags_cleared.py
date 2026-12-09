@@ -2,6 +2,12 @@
 
 全程只在临时文件上读写，不触碰真实 portfolio.json。
 """
+
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
 import os
 import tempfile
 from datetime import date
@@ -83,10 +89,21 @@ w._on_value_editing_finished()
 app.processEvents()
 check("市值归 0 后进入已清仓", [i.name for i in w.portfolio.cleared] == ["招商中银稳富"])
 check("已清仓列表 1 行", w.cleared_list.count() == 1)
-check("已清仓条目只读", w._readonly and not w.name_edit.isEnabled()
-      and not w.btn_tx_add.isEnabled())
-check("只读提示可见", w.ro_hint.isVisible())
+check("已清仓条目仍可编辑", w.name_edit.isEnabled() and w.value_spin.isEnabled()
+      and w.btn_tx_add.isEnabled() and w.tag_btn.isEnabled())
+check("清仓提示可见（仅提示，不锁编辑）", w.cleared_hint.isVisible())
 check("持仓列表只剩 1 项", w.active_list.count() == 1)
+
+# ---------- 已清仓条目改回非 0 市值 -> 自动回持仓列表
+w._select_inv(a)
+app.processEvents()
+w.value_spin.setValue(8800.0)
+w._on_value_editing_finished()
+app.processEvents()
+check("市值改回非 0 后自动回到持仓列表",
+      a in w.portfolio.active and w.cleared_list.count() == 0,
+      str([i.name for i in w.portfolio.active]))
+check("回到持仓后选中项仍是它", w.current_investment() is a)
 
 # ---------- 空条目不算清仓
 w.add_investment()

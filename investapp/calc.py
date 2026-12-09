@@ -4,7 +4,7 @@ from __future__ import annotations
 from datetime import date
 from typing import List, Optional
 
-from .models import Investment, Transaction
+from .models import CASH_INCOME, Investment, Transaction
 
 
 # ---------------------------------------------------------------- XIRR
@@ -117,12 +117,23 @@ class InvestmentStats:
         if inv.current_fx:
             self.profit_fc = self.value_cny / inv.current_fx + sum(self.flows_fc)
 
-        # 汇率变动
+        # 现金收入（分红 + 利息）：持仓自身产生的现金流，与“卖出回收”区分
+        self.cash_income_cny = sum(t.amount * t.fx for t in txs
+                                   if t.type in CASH_INCOME)
+        self.cash_income_12m_cny = sum(
+            t.amount * t.fx for t in txs
+            if t.type in CASH_INCOME and 0 <= (valuation_date - t.date).days <= 365
+        )
+
+        # 汇率变动：用加权平均成本汇率（多笔买入时首笔汇率会失真）
         self.fx_change = None
+        self.fx_cost = None
         if inv.currency != "CNY" and txs:
-            first_fx = txs[0].fx
-            if first_fx:
-                self.fx_change = inv.current_fx / first_fx - 1.0
+            weighted = (self.paid / self.paid_fc) if self.paid_fc else None
+            base = weighted or txs[0].fx
+            if base:
+                self.fx_cost = weighted
+                self.fx_change = inv.current_fx / base - 1.0
 
         # XIRR（人民币口径，期末市值作为最后一笔正现金流）
         self.xirr = None
@@ -165,27 +176,74 @@ class InvestmentStats:
 
 # ---------------------------------------------------------------- 组合汇总
 class PortfolioStats:
+    """组合汇总。
+
+    两个 XIRR 口径必须分开看：
+      xirr        —— 含已清仓，全历史资金加权（反映“这个账户做过的一切”）
+      xirr_active —— 仅在仓条目（反映“当前这套持仓的表现”）
+    已清仓条目只有历史现金流、没有期末市值，混进来会把回收款当成收益，
+    导致 xirr 失真（清仓越多偏得越厉害）。
+    """
+
     def __init__(self, investments: List[Investment], valuation_date: date):
         self.valuation_date = valuation_date
-        self.dates: List[date] = []
-        self.flows: List[float] = []
-        self.total_value_cny = 0.0
-        self.paid = 0.0
-        self.received = 0.0
-
-        for inv in investments:
-            txs = inv.sorted_transactions()
-            for t in txs:
-                self.dates.append(t.date)
-                self.flows.append(t.signed_cny)
-            self.total_value_cny += inv.current_value_cny
-            self.paid += -sum(a for a in (t.signed_cny for t in txs) if a < 0)
-            self.received += sum(a for a in (t.signed_cny for t in txs) if a > 0)
+        self.dates, self.flows, self.total_value_cny, self.paid, self.received = \
+            self._walk(investments)
 
         self.profit = self.total_value_cny + sum(self.flows)
         self.simple_return = (self.profit / self.paid) if self.paid > 0 else None
-        self.xirr = None
-        if self.dates:
-            r = xirr(self.dates + [valuation_date], self.flows + [self.total_value_cny])
-            self.xirr = r
+        self.xirr = self._xirr(self.dates, self.flows, self.total_value_cny)
+
+        # 在仓口径
+        active = [i for i in investments if not i.is_cleared]
+        self.active: List[Investment] = active
+        a_dates, a_flows, a_value, a_paid, a_received = self._walk(active)
+        self.active_dates = a_dates
+        self.active_flows = a_flows
+        self.active_value_cny = a_value
+        self.active_paid = a_paid
+        self.active_received = a_received
+        self.active_profit = a_value + sum(a_flows)
+        self.active_simple_return = (self.active_profit / a_paid) if a_paid > 0 else None
+        self.xirr_active = self._xirr(a_dates, a_flows, a_value)
+
+        # 现金收入（分红 + 利息）：现金流口径的核心指标
+        self.cash_income_cny = self._cash_income(investments, None)
+        self.cash_income_12m_cny = self._cash_income(active, 365)
+        self.cash_yield_12m = (
+            self.cash_income_12m_cny / a_value if a_value > 0 else None)
+
         self.twrr = None  # 组合级 TWRR 需逐日估值，未提供时不做组合级估算
+
+    def _xirr(self, dates, flows, end_value):
+        if not dates:
+            return None
+        return xirr(dates + [self.valuation_date], flows + [end_value])
+
+    @staticmethod
+    def _walk(investments: List[Investment]):
+        dates: List[date] = []
+        flows: List[float] = []
+        total = 0.0
+        paid = 0.0
+        received = 0.0
+        for inv in investments:
+            txs = inv.sorted_transactions()
+            for t in txs:
+                dates.append(t.date)
+                flows.append(t.signed_cny)
+            total += inv.current_value_cny
+            paid += -sum(a for a in (t.signed_cny for t in txs) if a < 0)
+            received += sum(a for a in (t.signed_cny for t in txs) if a > 0)
+        return dates, flows, total, paid, received
+
+    def _cash_income(self, investments: List[Investment], days: Optional[int]):
+        total = 0.0
+        for inv in investments:
+            for t in inv.sorted_transactions():
+                if t.type not in CASH_INCOME:
+                    continue
+                if days is not None and not 0 <= (self.valuation_date - t.date).days <= days:
+                    continue
+                total += t.amount * t.fx
+        return total

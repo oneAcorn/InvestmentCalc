@@ -2,6 +2,12 @@
 
 注意：全程只在临时文件上读写，绝不触碰真实的 portfolio.json。
 """
+
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
 import os
 import tempfile
 from datetime import date

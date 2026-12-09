@@ -583,7 +583,7 @@ class MainWindow(QMainWindow):
         self.portfolio = Portfolio()
         self.data_path = None
         self._loading = False
-        self._readonly = False
+        self._editable = False
         self._current: Investment | None = None
 
         self._build_ui()
@@ -680,7 +680,7 @@ class MainWindow(QMainWindow):
         self.cleared_list.currentRowChanged.connect(
             lambda *_: self._handle_select(self.cleared_list))
         blay.addWidget(self.cleared_list, 1)
-        hint = QLabel("市值为 0 的条目自动归入此表，仅供查看（右键可移回持仓）。")
+        hint = QLabel("市值为 0 的条目自动归入此表，仍可正常编辑；右键可移回持仓或删除。")
         hint.setWordWrap(True)
         hint.setStyleSheet("color:#8a97a6;font-size:11px;")
         blay.addWidget(hint)
@@ -750,12 +750,15 @@ class MainWindow(QMainWindow):
         form.addWidget(self.tag_btn, 3, 3)
         lay.addLayout(form)
 
-        self.ro_hint = QLabel("🔒 已清仓（当前市值 0）：本条目为只读视图，不可修改。")
-        self.ro_hint.setStyleSheet(
-            "background:#fff6e5;border:1px solid #f0d9a8;color:#8a6d1f;"
+        self.cleared_hint = QLabel(
+            "当前市值为 0：本条目在下方“已清仓”列表中，仍可正常编辑；"
+            "把市值改回非 0 会自动回到持仓列表。")
+        self.cleared_hint.setWordWrap(True)
+        self.cleared_hint.setStyleSheet(
+            "background:#eef4fb;border:1px solid #c3d5e6;color:#41627e;"
             "padding:6px;border-radius:4px;")
-        self.ro_hint.setVisible(False)
-        lay.addWidget(self.ro_hint)
+        self.cleared_hint.setVisible(False)
+        lay.addWidget(self.cleared_hint)
 
         self.stats_label = QLabel()
         self.stats_label.setWordWrap(True)
@@ -990,7 +993,8 @@ class MainWindow(QMainWindow):
                 self.note_edit.setText(inv.note)
         finally:
             self._loading = prev
-        self._set_readonly(inv is None or inv.is_cleared)
+        self._set_editable(inv is not None)
+        self.cleared_hint.setVisible(inv is not None and inv.is_cleared)
         self._load_tags(inv if inv is not None else None)
 
     def _load_tags(self, inv: Investment | None):
@@ -1011,22 +1015,19 @@ class MainWindow(QMainWindow):
         for idx, name in enumerate(inv.tags):
             chip = TagChip(name, self.portfolio.tag_color(name))
             first = idx == 0 and len(inv.tags) > 1
-            if self._readonly:
-                chip.setToolTip(f"标签：{name}")
-            else:
-                extra = "（第一个标签=分组标签，右键可左移/右移）" if first else "（右键可左移/右移）"
-                chip.setToolTip(f"标签：{name}{extra}；左键点击移除")
-                chip.setCursor(Qt.PointingHandCursor)
-                chip.clicked.connect(lambda n=name: self._remove_tag(n))
-                chip.setContextMenuPolicy(Qt.CustomContextMenu)
-                chip.customContextMenuRequested.connect(
-                    lambda pos, n=name, c=chip: self._chip_menu(n, c, pos))
+            extra = "（第一个标签=分组标签，右键可左移/右移）" if first else "（右键可左移/右移）"
+            chip.setToolTip(f"标签：{name}{extra}；左键点击移除")
+            chip.setCursor(Qt.PointingHandCursor)
+            chip.clicked.connect(lambda n=name: self._remove_tag(n))
+            chip.setContextMenuPolicy(Qt.CustomContextMenu)
+            chip.customContextMenuRequested.connect(
+                lambda pos, n=name, c=chip: self._chip_menu(n, c, pos))
             self.chip_layout.addWidget(chip)
         self.chip_layout.addStretch(1)
 
     def _chip_menu(self, name: str, chip: TagChip, pos):
         inv = self.current_investment()
-        if inv is None or self._readonly or name not in inv.tags:
+        if inv is None or name not in inv.tags:
             return
         i = inv.tags.index(name)
         menu = QMenu(self)
@@ -1044,14 +1045,13 @@ class MainWindow(QMainWindow):
         elif act is act_del:
             self._remove_tag(name)
 
-    def _set_readonly(self, ro: bool):
-        self._readonly = ro
+    def _set_editable(self, on: bool):
+        self._editable = on
         for w in (self.name_edit, self.itype_combo, self.currency_combo,
                   self.value_spin, self.note_edit, self.tag_btn):
-            w.setEnabled(not ro)
+            w.setEnabled(on)
         for b in (self.btn_tx_add, self.btn_tx_edit, self.btn_tx_del):
-            b.setEnabled(not ro)
-        self.ro_hint.setVisible(ro)
+            b.setEnabled(on)
         self._sync_fx_enabled()
 
     def _load_stats(self, inv: Investment | None):
@@ -1076,6 +1076,11 @@ class MainWindow(QMainWindow):
             f"<span style='color:{_pct_color(st.simple_return)}'>"
             f"({_fmt_pct(st.simple_return)})</span>",
         ]
+        if st.cash_income_cny:
+            income = f"现金收入(分红+利息): ¥{_fmt_num(st.cash_income_cny)}"
+            if st.cash_income_12m_cny:
+                income += f"   |   近12个月: ¥{_fmt_num(st.cash_income_12m_cny)}"
+            html.append(income)
         days = st.hold_days()
         if days is not None:
             html.append(f"持有天数: {days}")
@@ -1091,7 +1096,9 @@ class MainWindow(QMainWindow):
             approx_fc = " <span style='color:#888'>*按成本估算</span>" if (
                 st.twrr_fc is not None and not any(t.holding_value is not None for t in st.txs)
             ) else ""
-            html.append(f"外币收益: {_fmt_num(fc)} {c}  汇率变动: {_fmt_pct(st.fx_change)}")
+            html.append(f"外币收益: {_fmt_num(fc)} {c}   汇率变动: {_fmt_pct(st.fx_change)}"
+                        + (f"（加权成本汇率 {_fmt_num(st.fx_cost, 4)}）"
+                           if st.fx_cost else ""))
             html.append(f"外币口径(不含汇率) XIRR: "
                         f"<span style='color:{_pct_color(st.xirr_fc)}'>{_fmt_pct(st.xirr_fc)}</span>"
                         f"   |   TWRR: "
@@ -1132,15 +1139,21 @@ class MainWindow(QMainWindow):
             f"累计投入: ¥{_fmt_num(ps.paid)}   "
             f"累计收益: ¥<span style='color:{_pct_color(ps.profit)}'>{_fmt_num(ps.profit)}</span> "
             f"({_fmt_pct(ps.simple_return)})",
-            f"组合 XIRR(年化): <span style='color:{_pct_color(ps.xirr)}'>{_fmt_pct(ps.xirr)}</span>",
+            f"在仓 XIRR(年化): <span style='color:{_pct_color(ps.xirr_active)}'>"
+            f"{_fmt_pct(ps.xirr_active)}</span>   |   含已清仓 XIRR: "
+            f"<span style='color:{_pct_color(ps.xirr)}'>{_fmt_pct(ps.xirr)}</span>",
         ]
+        if ps.cash_income_12m_cny:
+            parts.append(
+                f"近12个月现金收入(分红+利息): ¥{_fmt_num(ps.cash_income_12m_cny)}"
+                f"（占在仓市值 {_fmt_pct(ps.cash_yield_12m)}）")
         if ps_clr is not None:
             parts.append(
                 f"已清仓累计收益: ¥<span style='color:{_pct_color(ps_clr.profit)}'>"
                 f"{_fmt_num(ps_clr.profit)}</span> ({_fmt_pct(ps_clr.simple_return)})   "
                 f"已清仓 XIRR: <span style='color:{_pct_color(ps_clr.xirr)}'>"
                 f"{_fmt_pct(ps_clr.xirr)}</span>")
-        self.summary_label.setText(" | ".join(parts))
+        self.summary_label.setText("<br>".join(parts))
 
     # ------------------------------------------------------------ 事件
     def _handle_select(self, listw: QListWidget):
@@ -1212,7 +1225,7 @@ class MainWindow(QMainWindow):
         return inv
 
     def _commit_name(self):
-        if self._loading or self._readonly:
+        if self._loading:
             return
         inv = self.current_investment()
         if inv is None:
@@ -1231,7 +1244,7 @@ class MainWindow(QMainWindow):
         self._save_and_refresh()
 
     def _commit_itype(self):
-        if self._loading or self._readonly:
+        if self._loading:
             return
         inv = self.current_investment()
         if inv and inv.itype != self.itype_combo.currentText():
@@ -1239,7 +1252,7 @@ class MainWindow(QMainWindow):
             self._save_and_refresh()
 
     def _commit_currency(self):
-        if self._loading or self._readonly:
+        if self._loading:
             return
         inv = self.current_investment()
         if inv:
@@ -1256,10 +1269,10 @@ class MainWindow(QMainWindow):
 
     def _sync_fx_enabled(self):
         non_cny = self.currency_combo.currentText() != "CNY"
-        self.fx_spin.setEnabled(non_cny and not self._readonly)
+        self.fx_spin.setEnabled(non_cny and self._editable)
 
     def _commit_value(self):
-        if self._loading or self._readonly:
+        if self._loading:
             return
         inv = self.current_investment()
         if inv:
@@ -1267,17 +1280,23 @@ class MainWindow(QMainWindow):
             self._save_and_recalc()
 
     def _on_value_editing_finished(self):
-        """市值填完后再判断是否跨入“已清仓”，避免输入过程被打断。"""
-        if self._loading or self._readonly:
+        """市值填完后判断是否需要在“持仓 / 已清仓”之间挪动，避免输入过程被打断。"""
+        if self._loading:
             return
         inv = self.current_investment()
-        if inv is not None and inv.is_cleared:
-            self.statusBar().showMessage(f"“{inv.name}”市值为 0，已移入已清仓列表", 6000)
-            # 延后到事件循环：此时可能在鼠标事件里（失焦），直接重建列表会让点击命错行
-            QTimer.singleShot(0, self.refresh)
+        if inv is None:
+            return
+        in_cleared = self._item_of(self.cleared_list, inv) is not None
+        if inv.is_cleared == in_cleared:
+            return
+        msg = ("市值为 0，已移入已清仓列表" if inv.is_cleared
+               else "市值已恢复，已移回持仓列表")
+        self.statusBar().showMessage(f"“{inv.name}”{msg}", 6000)
+        # 延后到事件循环：此时可能在鼠标事件里（失焦），直接重建列表会让点击命错行
+        QTimer.singleShot(0, self.refresh)
 
     def _commit_fx(self):
-        if self._loading or self._readonly:
+        if self._loading:
             return
         inv = self.current_investment()
         if inv:
@@ -1285,7 +1304,7 @@ class MainWindow(QMainWindow):
             self._save_and_recalc()
 
     def _commit_note(self):
-        if self._loading or self._readonly:
+        if self._loading:
             return
         inv = self.current_investment()
         if inv and inv.note != self.note_edit.text().strip():
@@ -1320,9 +1339,6 @@ class MainWindow(QMainWindow):
         if inv is None:
             QMessageBox.information(self, "提示", "请先在左侧选择一个投资条目。")
             return
-        if self._readonly:
-            QMessageBox.information(self, "已清仓", "已清仓条目为只读，不能修改标签。")
-            return
         dlg = TagSelectDialog(self, self.portfolio, inv.tags)
         accepted = dlg.exec() == QDialog.Accepted
         if accepted:
@@ -1331,7 +1347,7 @@ class MainWindow(QMainWindow):
 
     def _remove_tag(self, name: str):
         inv = self.current_investment()
-        if inv is None or self._readonly:
+        if inv is None:
             return
         if name in inv.tags:
             inv.tags = [t for t in inv.tags if t != name]
@@ -1340,7 +1356,7 @@ class MainWindow(QMainWindow):
     def _move_current_tag(self, name: str, delta: int):
         """调整该条目内标签的先后；第一个标签决定“按标签排序”的分组。"""
         inv = self.current_investment()
-        if inv is None or self._readonly or name not in inv.tags:
+        if inv is None or name not in inv.tags:
             return
         i = inv.tags.index(name)
         j = i + delta
@@ -1402,7 +1418,7 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------ 交易增删改
     def add_transaction(self):
         inv = self._selected_or_warn()
-        if inv is None or self._readonly:
+        if inv is None:
             return
         dlg = TransactionDialog(self, inv.currency)
         if dlg.exec() == QDialog.Accepted:
@@ -1411,7 +1427,7 @@ class MainWindow(QMainWindow):
 
     def edit_transaction(self):
         inv = self._selected_or_warn()
-        if inv is None or self._readonly:
+        if inv is None:
             return
         row = self.tx_table.currentRow()
         txs = inv.sorted_transactions()
@@ -1428,7 +1444,7 @@ class MainWindow(QMainWindow):
 
     def delete_transaction(self):
         inv = self._selected_or_warn()
-        if inv is None or self._readonly:
+        if inv is None:
             return
         row = self.tx_table.currentRow()
         txs = inv.sorted_transactions()
@@ -1520,8 +1536,8 @@ class MainWindow(QMainWindow):
             "<b>条目内标签顺序</b>：在条目详情的标签行，右键某个标签可左移/右移（左键点击是移除）；"
             "也可以打开“选择标签…”用上移/下移调整，第一个标签即为分组标签。<br><br>"
             "<b>已清仓列表</b>：当前市值为 0 且已有交易记录的条目会自动归入下方"
-            "“已清仓”列表，选中后仅展示数据、不可编辑；"
-            "右键可“移回持仓”（重新填写市值）或删除。<br><br>"
+            "“已清仓”列表，仍可正常编辑（改市值、改交易、改标签都可以）；"
+            "把市值改回非 0 会自动回到持仓列表；右键可“移回持仓”或删除。<br><br>"
             "<b>现金流约定</b>：买入/申购/存入 = 投入资金(负)；"
             "卖出/赎回/取出/分红/利息 = 收回资金(正)；当前市值作为期末正现金流。<br><br>"
             "<b>XIRR</b>：按交易日折算的人民币口径内部收益率(年化)。<br>"

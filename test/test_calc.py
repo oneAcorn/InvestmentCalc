@@ -1,4 +1,10 @@
-"""计算与 Excel 往返验证（python test_calc.py）。"""
+"""计算与 Excel 往返验证（python test/test_calc.py）。"""
+
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
 from datetime import date
 
 from investapp.calc import InvestmentStats, PortfolioStats, twrr, xirr
@@ -78,6 +84,47 @@ pf = Portfolio([inv1, inv2])
 ps = PortfolioStats(pf.investments, date(2024, 1, 1))
 check("组合总市值", approx(ps.total_value_cny, 11000 + 84700, 1e-6), ps.total_value_cny)
 check("组合XIRR", ps.xirr is not None, ps.xirr)
+
+# ---- 汇率变动：加权平均成本汇率（不能只看首笔） ----
+inv_w = Investment(name="多笔美元", itype="理财", currency="USD",
+                   current_value=2000.0, current_fx=6.67,
+                   transactions=[
+                       Transaction(date(2025, 1, 1), "买入", 1000.0, 7.0),
+                       Transaction(date(2025, 6, 1), "买入", 1000.0, 7.4),
+                   ])
+st_w = InvestmentStats(inv_w, date(2025, 12, 31))
+check("加权成本汇率=7.2", approx(st_w.fx_cost, 7.2, 1e-9), st_w.fx_cost)
+check("汇率变动按加权成本", approx(st_w.fx_change, 6.67 / 7.2 - 1, 1e-9), st_w.fx_change)
+check("汇率变动不是首笔口径", not approx(st_w.fx_change, 6.67 / 7.0 - 1, 1e-9), st_w.fx_change)
+
+# ---- 组合 XIRR：在仓 / 含已清仓 两个口径分开 ----
+act = Investment(name="在仓", itype="股票", current_value=12000.0, current_fx=1.0,
+                 transactions=[Transaction(date(2023, 1, 1), "买入", 10000.0, 1.0)])
+clr = Investment(name="已清仓", itype="股票", current_value=0.0, current_fx=1.0,
+                 transactions=[
+                     Transaction(date(2023, 1, 1), "买入", 10000.0, 1.0),
+                     Transaction(date(2024, 1, 1), "卖出", 15000.0, 1.0),
+                 ])
+ps2 = PortfolioStats([act, clr], date(2025, 1, 1))
+ps_only = PortfolioStats([act], date(2025, 1, 1))
+check("在仓XIRR == 只算在仓条目", approx(ps2.xirr_active, ps_only.xirr, 1e-9), ps2.xirr_active)
+check("含已清仓XIRR 与在仓口径不同", not approx(ps2.xirr, ps2.xirr_active, 1e-6), ps2.xirr)
+check("在仓市值不含已清仓", approx(ps2.active_value_cny, 12000.0, 1e-6), ps2.active_value_cny)
+
+# ---- 现金收入：分红/利息单列，与卖出回收区分 ----
+inc = Investment(name="红利", itype="股票", current_value=10000.0, current_fx=1.0,
+                 transactions=[
+                     Transaction(date(2023, 1, 1), "买入", 10000.0, 1.0),
+                     Transaction(date(2024, 3, 1), "分红", 300.0, 1.0),
+                     Transaction(date(2025, 6, 1), "利息", 200.0, 1.0),
+                 ])
+st_inc = InvestmentStats(inc, date(2025, 12, 31))
+check("累计现金收入=500", approx(st_inc.cash_income_cny, 500.0, 1e-9), st_inc.cash_income_cny)
+check("近12个月现金收入=200", approx(st_inc.cash_income_12m_cny, 200.0, 1e-9),
+      st_inc.cash_income_12m_cny)
+ps3 = PortfolioStats([inc], date(2025, 12, 31))
+check("近12个月现金收益率=2%", approx(ps3.cash_yield_12m, 0.02, 1e-9), ps3.cash_yield_12m)
+check("现金收入不计入已清仓", ps2.cash_income_12m_cny == 0.0, ps2.cash_income_12m_cny)
 
 # ---- Excel 往返 ----
 import os
